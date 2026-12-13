@@ -1,21 +1,9 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'amana_db.dart';
 
-String fmtDateTime(DateTime dt) {
-  final m = dt.month.toString().padLeft(2, '0');
-  final d = dt.day.toString().padLeft(2, '0');
-  final h = dt.hour.toString().padLeft(2, '0');
-  final min = dt.minute.toString().padLeft(2, '0');
-  return '${dt.year}-$m-$d $h:$min';
-}
-
-String fmtDateOnly(DateTime dt) {
-  final m = dt.month.toString().padLeft(2, '0');
-  final d = dt.day.toString().padLeft(2, '0');
-  return '${dt.year}-$m-$d';
-}
-
-String fmtIso(String iso) => iso.length >= 16 ? iso.substring(0, 16).replaceAll('T', ' ') : iso;
+String fmtDateTime(DateTime dt, [String pattern = 'dd/MM/yyyy HH:mm']) => formatAppDate(dt, pattern);
+String fmtIso(String iso, [String pattern = 'dd/MM/yyyy HH:mm']) => formatAppIso(iso, pattern);
 
 Future<DateTime?> pickDateTime(BuildContext context, DateTime initial) async {
   final d = await showDatePicker(context: context, initialDate: initial, firstDate: DateTime(2020), lastDate: DateTime(2035));
@@ -23,6 +11,16 @@ Future<DateTime?> pickDateTime(BuildContext context, DateTime initial) async {
   final t = await showTimePicker(context: context, initialTime: TimeOfDay.fromDateTime(initial));
   if (t == null) return DateTime(d.year, d.month, d.day, initial.hour, initial.minute);
   return DateTime(d.year, d.month, d.day, t.hour, t.minute);
+}
+
+Widget? buildShopLogoWidget(Map<String, String> shop, {double size = 46}) {
+  final b64 = (shop['shop_logo_b64'] ?? '').trim();
+  if (b64.isEmpty) return null;
+  try {
+    return Image.memory(base64Decode(b64), width: size, height: size, fit: BoxFit.contain);
+  } catch (_) {
+    return null;
+  }
 }
 
 class AppStrings {
@@ -55,13 +53,7 @@ Future<StaffUser?> verifyAdminPinDialog(BuildContext context, AppStrings tr, {St
     context: context,
     builder: (ctx) => AlertDialog(
       title: Text(title ?? tr.t('Shigar da Mabuɗin Sirri (PIN)', 'Enter Secret PIN (Admin)')),
-      content: TextField(
-        controller: pinCtrl,
-        obscureText: true,
-        autofocus: true,
-        keyboardType: TextInputType.number,
-        decoration: InputDecoration(labelText: tr.t('PIN na Sirri', 'Secret PIN'), border: const OutlineInputBorder()),
-      ),
+      content: TextField(controller: pinCtrl, obscureText: true, autofocus: true, keyboardType: TextInputType.number, decoration: InputDecoration(labelText: tr.t('PIN na Sirri', 'Secret PIN'), border: const OutlineInputBorder())),
       actions: [
         TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr.cancel)),
         FilledButton(
@@ -81,6 +73,16 @@ Future<StaffUser?> verifyAdminPinDialog(BuildContext context, AppStrings tr, {St
   );
 }
 
+Widget _tblHeader(String text, {TextAlign align = TextAlign.left}) => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 7),
+      child: Text(text, textAlign: align, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Colors.white)),
+    );
+
+Widget _tblCell(String text, {TextAlign align = TextAlign.left, bool bold = false}) => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 6),
+      child: Text(text, textAlign: align, style: TextStyle(fontSize: 11, fontWeight: bold ? FontWeight.bold : FontWeight.normal)),
+    );
+
 Future<void> showReportPreview(
   BuildContext context,
   AppStrings tr, {
@@ -93,15 +95,7 @@ Future<void> showReportPreview(
   final shop = await AmanaDb.instance.getShopSettings();
   if (!context.mounted) return;
   await Navigator.of(context).push(MaterialPageRoute(
-    builder: (_) => ReportTablePreviewPage(
-      tr: tr,
-      shop: shop,
-      title: title,
-      subtitle: subtitle,
-      headers: headers,
-      rows: rows,
-      summaryLines: summaryLines,
-    ),
+    builder: (_) => ReportTablePreviewPage(tr: tr, shop: shop, title: title, subtitle: subtitle, headers: headers, rows: rows, summaryLines: summaryLines),
   ));
 }
 
@@ -113,108 +107,118 @@ class ReportTablePreviewPage extends StatefulWidget {
   final List<String> headers;
   final List<List<String>> rows;
   final List<({String label, String value, bool bold})> summaryLines;
-  const ReportTablePreviewPage({
-    super.key,
-    required this.tr,
-    required this.shop,
-    required this.title,
-    required this.subtitle,
-    required this.headers,
-    required this.rows,
-    required this.summaryLines,
-  });
+  const ReportTablePreviewPage({super.key, required this.tr, required this.shop, required this.title, required this.subtitle, required this.headers, required this.rows, required this.summaryLines});
   @override
   State<ReportTablePreviewPage> createState() => _ReportTablePreviewPageState();
 }
 
 class _ReportTablePreviewPageState extends State<ReportTablePreviewPage> {
   ReceiptPaper _paper = ReceiptPaper.a4;
+  int _turns = 0;
+  double _scale = 1.0;
+  final _zoomCtrl = TransformationController();
+
+  @override
+  void dispose() {
+    _zoomCtrl.dispose();
+    super.dispose();
+  }
+
+  void _setZoom(double next) {
+    final s = next.clamp(0.5, 3.5);
+    setState(() {
+      _scale = s;
+      _zoomCtrl.value = Matrix4.diagonal3Values(s, s, 1.0);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final tr = widget.tr;
     final shop = widget.shop;
+    final logo = buildShopLogoWidget(shop, size: 42);
+
     return Scaffold(
       backgroundColor: const Color(0xFFECEFF1),
-      appBar: AppBar(title: Text(tr.t('Duba Rahoto (Preview)', 'Report Preview'))),
+      appBar: AppBar(
+        title: Text(tr.t('Duba Rahoto', 'Preview')),
+        actions: [
+          IconButton(tooltip: 'Zoom Out', icon: const Icon(Icons.zoom_out), onPressed: () => _setZoom(_scale - 0.25)),
+          IconButton(tooltip: 'Zoom In', icon: const Icon(Icons.zoom_in), onPressed: () => _setZoom(_scale + 0.25)),
+          IconButton(tooltip: 'Rotate', icon: const Icon(Icons.rotate_right), onPressed: () => setState(() => _turns = (_turns + 1) % 4)),
+          IconButton(tooltip: 'Reset', icon: const Icon(Icons.refresh), onPressed: () { setState(() => _turns = 0); _setZoom(1.0); }),
+        ],
+      ),
       body: Column(children: [
         Expanded(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(10),
-            child: Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(8), border: Border.all(color: Colors.grey.shade400)),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                Text(shop['shop_name'] ?? 'AMANA BUSINESS MANAGER', textAlign: TextAlign.center, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                if ((shop['shop_phone'] ?? '').isNotEmpty)
-                  Text('Tel: ${shop['shop_phone']}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 11, color: Colors.black54)),
-                const Divider(height: 16),
-                Text(widget.title, textAlign: TextAlign.center, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Color(0xFF0D6E4F))),
-                if (widget.subtitle.isNotEmpty)
-                  Text(widget.subtitle, textAlign: TextAlign.center, style: const TextStyle(fontSize: 11, color: Colors.black54)),
-                const SizedBox(height: 10),
-                Container(
-                  color: Colors.grey.shade200,
-                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-                  child: Row(
-                    children: widget.headers.asMap().entries.map((e) {
-                      final flex = e.key == 0 ? 1 : (e.key == 1 ? 3 : 2);
-                      return Expanded(flex: flex, child: Text(e.value, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 10)));
-                    }).toList(),
-                  ),
+          child: InteractiveViewer(
+            transformationController: _zoomCtrl,
+            minScale: 0.5,
+            maxScale: 4.0,
+            boundaryMargin: const EdgeInsets.all(60),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(10),
+              child: RotatedBox(
+                quarterTurns: _turns,
+                child: Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(8), border: Border.all(color: Colors.grey.shade500)),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                    if (logo != null) Center(child: Padding(padding: const EdgeInsets.only(bottom: 4), child: logo)),
+                    Text(shop['shop_name'] ?? 'AMANA BUSINESS MANAGER', textAlign: TextAlign.center, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                    if ((shop['shop_phone'] ?? '').isNotEmpty) Text('Tel: ${shop['shop_phone']}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 11, color: Colors.black54)),
+                    const Divider(height: 16),
+                    Text(widget.title, textAlign: TextAlign.center, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Color(0xFF0D6E4F))),
+                    if (widget.subtitle.isNotEmpty) Text(widget.subtitle, textAlign: TextAlign.center, style: const TextStyle(fontSize: 11, color: Colors.black54)),
+                    const SizedBox(height: 10),
+                    if (widget.rows.isEmpty)
+                      Padding(padding: const EdgeInsets.all(16), child: Text(tr.t('Babu bayanai.', 'No records.'), textAlign: TextAlign.center))
+                    else
+                      Table(
+                        border: TableBorder.all(color: Colors.grey.shade600, width: 0.8),
+                        columnWidths: {
+                          0: const FlexColumnWidth(0.9),
+                          if (widget.headers.length > 1) 1: const FlexColumnWidth(3.0),
+                        },
+                        defaultColumnWidth: const FlexColumnWidth(2.0),
+                        children: [
+                          TableRow(
+                            decoration: const BoxDecoration(color: Color(0xFF0D6E4F)),
+                            children: widget.headers.map((h) => _tblHeader(h)).toList(),
+                          ),
+                          ...widget.rows.map((r) => TableRow(children: r.map((c) => _tblCell(c)).toList())),
+                        ],
+                      ),
+                    if (widget.summaryLines.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      ...widget.summaryLines.map((s) => Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                              Text(s.label, style: TextStyle(fontSize: 12, fontWeight: s.bold ? FontWeight.bold : FontWeight.normal)),
+                              Text(s.value, style: TextStyle(fontSize: 12, fontWeight: s.bold ? FontWeight.bold : FontWeight.normal, color: const Color(0xFF0D6E4F))),
+                            ]),
+                          )),
+                    ],
+                  ]),
                 ),
-                if (widget.rows.isEmpty)
-                  Padding(padding: const EdgeInsets.all(16), child: Text(tr.t('Babu bayanai.', 'No records.'), textAlign: TextAlign.center))
-                else
-                  ...widget.rows.map((r) => Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-                        decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade300))),
-                        child: Row(
-                          children: r.asMap().entries.map((e) {
-                            final flex = e.key == 0 ? 1 : (e.key == 1 ? 3 : 2);
-                            return Expanded(flex: flex, child: Text(e.value, style: const TextStyle(fontSize: 10)));
-                          }).toList(),
-                        ),
-                      )),
-                if (widget.summaryLines.isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  ...widget.summaryLines.map((s) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                          Text(s.label, style: TextStyle(fontSize: 12, fontWeight: s.bold ? FontWeight.bold : FontWeight.normal)),
-                          Text(s.value, style: TextStyle(fontSize: 12, fontWeight: s.bold ? FontWeight.bold : FontWeight.normal, color: const Color(0xFF0D6E4F))),
-                        ]),
-                      )),
-                ],
-              ]),
+              ),
             ),
           ),
         ),
         Container(
           color: Colors.white,
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Wrap(spacing: 8, children: [
+            Wrap(spacing: 6, children: [
               ChoiceChip(label: const Text('A4'), selected: _paper == ReceiptPaper.a4, onSelected: (_) => setState(() => _paper = ReceiptPaper.a4)),
+              ChoiceChip(label: const Text('A5'), selected: _paper == ReceiptPaper.a5, onSelected: (_) => setState(() => _paper = ReceiptPaper.a5)),
               ChoiceChip(label: const Text('80mm'), selected: _paper == ReceiptPaper.thermal80, onSelected: (_) => setState(() => _paper = ReceiptPaper.thermal80)),
             ]),
             const SizedBox(height: 6),
             Row(children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  icon: const Icon(Icons.share),
-                  label: Text(tr.t('Aika PDF', 'Share PDF')),
-                  onPressed: () => ReceiptService.shareTableReport(paper: _paper, shop: shop, title: widget.title, subtitle: widget.subtitle, headers: widget.headers, rows: widget.rows, summaryLines: widget.summaryLines),
-                ),
-              ),
+              Expanded(child: OutlinedButton.icon(icon: const Icon(Icons.share), label: Text(tr.t('Aika PDF', 'Share PDF')), onPressed: () => ReceiptService.shareTableReport(paper: _paper, shop: shop, title: widget.title, subtitle: widget.subtitle, headers: widget.headers, rows: widget.rows, summaryLines: widget.summaryLines))),
               const SizedBox(width: 8),
-              Expanded(
-                child: FilledButton.icon(
-                  icon: const Icon(Icons.print),
-                  label: Text(tr.t('Buga (Print)', 'Print')),
-                  onPressed: () => ReceiptService.printTableReport(paper: _paper, shop: shop, title: widget.title, subtitle: widget.subtitle, headers: widget.headers, rows: widget.rows, summaryLines: widget.summaryLines),
-                ),
-              ),
+              Expanded(child: FilledButton.icon(icon: const Icon(Icons.print), label: Text(tr.t('Buga (Print)', 'Print')), onPressed: () => ReceiptService.printTableReport(paper: _paper, shop: shop, title: widget.title, subtitle: widget.subtitle, headers: widget.headers, rows: widget.rows, summaryLines: widget.summaryLines))),
             ]),
           ]),
         ),
@@ -256,6 +260,24 @@ class InvoicePreviewPage extends StatefulWidget {
 
 class _InvoicePreviewPageState extends State<InvoicePreviewPage> {
   ReceiptPaper _paper = ReceiptPaper.a4;
+  InvoiceStyle _style = InvoiceStyle.classic;
+  int _turns = 0;
+  double _scale = 1.0;
+  final _zoomCtrl = TransformationController();
+
+  @override
+  void dispose() {
+    _zoomCtrl.dispose();
+    super.dispose();
+  }
+
+  void _setZoom(double next) {
+    final s = next.clamp(0.5, 3.5);
+    setState(() {
+      _scale = s;
+      _zoomCtrl.value = Matrix4.diagonal3Values(s, s, 1.0);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -265,101 +287,141 @@ class _InvoicePreviewPageState extends State<InvoicePreviewPage> {
     final sale = widget.sale;
     final po = widget.po;
     final invNo = isSale ? sale!.receiptNo : po!.poNumber;
-    final dateStr = fmtIso(isSale ? sale!.createdAt : po!.createdAt);
+    final dateFmt = shop['date_format'] ?? 'dd/MM/yyyy HH:mm';
+    final dateStr = fmtIso(isSale ? sale!.createdAt : po!.createdAt, dateFmt);
     final party = isSale ? sale!.customerName : po!.supplierName;
     final cashier = isSale ? sale!.staffName : (widget.cashierName ?? '');
     final total = isSale ? sale!.total : po!.totalAmount;
     final paid = isSale ? sale!.amountPaid : po!.amountPaid;
-    final rem = isSale ? sale!.balanceAdded : ((po!.totalAmount - po.amountPaid) > 0 ? (po.totalAmount - po.amountPaid) : 0.0);
+    final rem = isSale ? sale!.balanceAdded : (po!.totalAmount - po.amountPaid);
+    final logo = buildShopLogoWidget(shop, size: 46);
 
     return Scaffold(
       backgroundColor: const Color(0xFFECEFF1),
-      appBar: AppBar(title: Text(tr.t('Duba Invoice (Screenshot)', 'Invoice Preview'))),
+      appBar: AppBar(
+        title: Text(tr.t('Duba Invoice', 'Preview')),
+        actions: [
+          IconButton(tooltip: 'Zoom Out', icon: const Icon(Icons.zoom_out), onPressed: () => _setZoom(_scale - 0.25)),
+          IconButton(tooltip: 'Zoom In', icon: const Icon(Icons.zoom_in), onPressed: () => _setZoom(_scale + 0.25)),
+          IconButton(tooltip: 'Rotate', icon: const Icon(Icons.rotate_right), onPressed: () => setState(() => _turns = (_turns + 1) % 4)),
+          IconButton(tooltip: 'Reset', icon: const Icon(Icons.refresh), onPressed: () { setState(() => _turns = 0); _setZoom(1.0); }),
+        ],
+      ),
       body: Column(children: [
         Expanded(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(12),
-            child: Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(8), border: Border.all(color: Colors.grey.shade400)),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                Text(shop['shop_name'] ?? 'AMANA BUSINESS MANAGER', textAlign: TextAlign.center, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
-                if ((shop['shop_address'] ?? '').isNotEmpty) Text(shop['shop_address']!, textAlign: TextAlign.center, style: const TextStyle(fontSize: 12, color: Colors.black54)),
-                if ((shop['shop_phone'] ?? '').isNotEmpty) Text('Tel: ${shop['shop_phone']}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 12, color: Colors.black54)),
-                const Divider(height: 18),
-                Center(child: Text(isSale ? 'SALES INVOICE' : 'PURCHASE INVOICE', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Color(0xFF0D6E4F)))),
-                const SizedBox(height: 8),
-                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                  Text('Invoice: $invNo', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-                  Text(dateStr, style: const TextStyle(fontSize: 12)),
-                ]),
-                const SizedBox(height: 4),
-                Text('${isSale ? "Client" : "Supplier"}: $party${isSale ? " (${sale!.paymentMethod})" : ""}', style: const TextStyle(fontSize: 12)),
-                if (cashier.isNotEmpty) Text('Cashier: $cashier', style: const TextStyle(fontSize: 12)),
-                const SizedBox(height: 10),
-                Container(
-                  color: Colors.grey.shade200,
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                  child: Row(children: [
-                    const Expanded(flex: 1, child: Text('S/N', textAlign: TextAlign.center, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                    const Expanded(flex: 4, child: Text('Item', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                    const Expanded(flex: 2, child: Text('Qty', textAlign: TextAlign.center, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                    Expanded(flex: 3, child: Text(isSale ? 'Price' : 'Cost', textAlign: TextAlign.right, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                    const Expanded(flex: 3, child: Text('Total', textAlign: TextAlign.right, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
+          child: InteractiveViewer(
+            transformationController: _zoomCtrl,
+            minScale: 0.5,
+            maxScale: 4.0,
+            boundaryMargin: const EdgeInsets.all(60),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(12),
+              child: RotatedBox(
+                quarterTurns: _turns,
+                child: Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(8), border: Border.all(color: Colors.grey.shade500)),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                    if (_style == InvoiceStyle.modern)
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        color: const Color(0xFF0D6E4F),
+                        child: Row(children: [
+                          if (logo != null) Padding(padding: const EdgeInsets.only(right: 10), child: logo),
+                          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Text(shop['shop_name'] ?? 'AMANA', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Colors.white)),
+                            if ((shop['shop_address'] ?? '').isNotEmpty) Text(shop['shop_address']!, style: const TextStyle(fontSize: 11, color: Colors.white70)),
+                            if ((shop['shop_phone'] ?? '').isNotEmpty) Text('Tel: ${shop['shop_phone']}', style: const TextStyle(fontSize: 11, color: Colors.white70)),
+                          ])),
+                          Text(isSale ? 'SALES\nINVOICE' : 'PURCHASE\nINVOICE', textAlign: TextAlign.right, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.white)),
+                        ]),
+                      )
+                    else ...[
+                      if (logo != null) Center(child: Padding(padding: const EdgeInsets.only(bottom: 4), child: logo)),
+                      Text(shop['shop_name'] ?? 'AMANA BUSINESS MANAGER', textAlign: TextAlign.center, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                      if ((shop['shop_address'] ?? '').isNotEmpty) Text(shop['shop_address']!, textAlign: TextAlign.center, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                      if ((shop['shop_phone'] ?? '').isNotEmpty) Text('Tel: ${shop['shop_phone']}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                      const Divider(height: 16),
+                      Center(child: Text(isSale ? 'SALES INVOICE' : 'PURCHASE INVOICE', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Color(0xFF0D6E4F)))),
+                    ],
+                    const SizedBox(height: 8),
+                    Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                      Text('Invoice: $invNo', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                      Text(dateStr, style: const TextStyle(fontSize: 12)),
+                    ]),
+                    const SizedBox(height: 4),
+                    Text('${isSale ? "Client" : "Supplier"}: $party${isSale ? " (${sale!.paymentMethod})" : ""}', style: const TextStyle(fontSize: 12)),
+                    if (cashier.isNotEmpty) Text('Cashier: $cashier', style: const TextStyle(fontSize: 12)),
+                    const SizedBox(height: 10),
+                    Table(
+                      border: TableBorder.all(color: Colors.grey.shade600, width: 0.8),
+                      columnWidths: const {0: FlexColumnWidth(0.9), 1: FlexColumnWidth(3.5), 2: FlexColumnWidth(1.3), 3: FlexColumnWidth(2.1), 4: FlexColumnWidth(2.3)},
+                      children: [
+                        TableRow(
+                          decoration: const BoxDecoration(color: Color(0xFF0D6E4F)),
+                          children: [_tblHeader('S/N', align: TextAlign.center), _tblHeader('Item'), _tblHeader('Qty', align: TextAlign.center), _tblHeader(isSale ? 'Price' : 'Cost', align: TextAlign.right), _tblHeader('Total', align: TextAlign.right)],
+                        ),
+                        if (isSale)
+                          ...(widget.saleItems ?? []).asMap().entries.map((e) => TableRow(children: [
+                                _tblCell('${e.key + 1}', align: TextAlign.center),
+                                _tblCell(e.value.productName),
+                                _tblCell(fmtQty(e.value.qty), align: TextAlign.center),
+                                _tblCell(fmtPlainMoney(e.value.unitPrice), align: TextAlign.right),
+                                _tblCell(fmtPlainMoney(e.value.qty * e.value.unitPrice), align: TextAlign.right, bold: true),
+                              ]))
+                        else
+                          ...(widget.poItems ?? []).asMap().entries.map((e) => TableRow(children: [
+                                _tblCell('${e.key + 1}', align: TextAlign.center),
+                                _tblCell(e.value.productName),
+                                _tblCell(fmtQty(e.value.qty), align: TextAlign.center),
+                                _tblCell(fmtPlainMoney(e.value.unitCost), align: TextAlign.right),
+                                _tblCell(fmtPlainMoney(e.value.qty * e.value.unitCost), align: TextAlign.right, bold: true),
+                              ])),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    if (isSale && sale!.discount > 0) ...[
+                      _sumRow('Subtotal:', fmtMoney(sale.subtotal)),
+                      _sumRow('Discount:', '-${fmtMoney(sale.discount)}'),
+                    ],
+                    _sumRow('TOTAL AMOUNT:', fmtMoney(total), bold: true, size: 14),
+                    _sumRow('Paid Amount:', fmtMoney(paid)),
+                    _sumRow('Remaining Balance:', fmtMoney(rem), bold: rem != 0, color: rem > 0 ? Colors.red : (rem < 0 ? Colors.blue.shade700 : const Color(0xFF0D6E4F))),
+                    const SizedBox(height: 12),
+                    const Text('Mun gode da kasuwanci!', textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: Colors.black54)),
                   ]),
                 ),
-                if (isSale)
-                  ...(widget.saleItems ?? []).asMap().entries.map((e) => Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                        decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade300))),
-                        child: Row(children: [
-                          Expanded(flex: 1, child: Text('${e.key + 1}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 11))),
-                          Expanded(flex: 4, child: Text(e.value.productName, style: const TextStyle(fontSize: 11))),
-                          Expanded(flex: 2, child: Text(fmtQty(e.value.qty), textAlign: TextAlign.center, style: const TextStyle(fontSize: 11))),
-                          Expanded(flex: 3, child: Text(fmtPlainMoney(e.value.unitPrice), textAlign: TextAlign.right, style: const TextStyle(fontSize: 11))),
-                          Expanded(flex: 3, child: Text(fmtPlainMoney(e.value.qty * e.value.unitPrice), textAlign: TextAlign.right, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold))),
-                        ]),
-                      ))
-                else
-                  ...(widget.poItems ?? []).asMap().entries.map((e) => Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                        decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade300))),
-                        child: Row(children: [
-                          Expanded(flex: 1, child: Text('${e.key + 1}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 11))),
-                          Expanded(flex: 4, child: Text(e.value.productName, style: const TextStyle(fontSize: 11))),
-                          Expanded(flex: 2, child: Text(fmtQty(e.value.qty), textAlign: TextAlign.center, style: const TextStyle(fontSize: 11))),
-                          Expanded(flex: 3, child: Text(fmtPlainMoney(e.value.unitCost), textAlign: TextAlign.right, style: const TextStyle(fontSize: 11))),
-                          Expanded(flex: 3, child: Text(fmtPlainMoney(e.value.qty * e.value.unitCost), textAlign: TextAlign.right, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold))),
-                        ]),
-                      )),
-                const SizedBox(height: 10),
-                if (isSale && sale!.discount > 0) ...[
-                  _sumRow('Subtotal:', fmtMoney(sale.subtotal)),
-                  _sumRow('Discount:', '-${fmtMoney(sale.discount)}'),
-                ],
-                _sumRow('TOTAL AMOUNT:', fmtMoney(total), bold: true, size: 14),
-                _sumRow('Paid Amount:', fmtMoney(paid)),
-                _sumRow('Remaining Balance:', fmtMoney(rem), bold: rem > 0, color: rem > 0 ? Colors.red : const Color(0xFF0D6E4F)),
-                const SizedBox(height: 12),
-                const Text('Mun gode da kasuwanci!', textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: Colors.black54)),
-              ]),
+              ),
             ),
           ),
         ),
         Container(
           color: Colors.white,
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+          padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Wrap(spacing: 6, children: [
-              ChoiceChip(label: const Text('A4'), selected: _paper == ReceiptPaper.a4, onSelected: (_) => setState(() => _paper = ReceiptPaper.a4)),
-              ChoiceChip(label: const Text('80mm'), selected: _paper == ReceiptPaper.thermal80, onSelected: (_) => setState(() => _paper = ReceiptPaper.thermal80)),
-              if (isSale) ChoiceChip(label: const Text('58mm'), selected: _paper == ReceiptPaper.thermal58, onSelected: (_) => setState(() => _paper = ReceiptPaper.thermal58)),
-            ]),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(children: [
+                ChoiceChip(label: const Text('Classic'), selected: _style == InvoiceStyle.classic, onSelected: (_) => setState(() => _style = InvoiceStyle.classic)),
+                const SizedBox(width: 4),
+                ChoiceChip(label: const Text('Modern'), selected: _style == InvoiceStyle.modern, onSelected: (_) => setState(() => _style = InvoiceStyle.modern)),
+                const SizedBox(width: 4),
+                ChoiceChip(label: const Text('Compact'), selected: _style == InvoiceStyle.compact, onSelected: (_) => setState(() => _style = InvoiceStyle.compact)),
+                const SizedBox(width: 10),
+                ChoiceChip(label: const Text('A4'), selected: _paper == ReceiptPaper.a4, onSelected: (_) => setState(() => _paper = ReceiptPaper.a4)),
+                const SizedBox(width: 4),
+                ChoiceChip(label: const Text('A5'), selected: _paper == ReceiptPaper.a5, onSelected: (_) => setState(() => _paper = ReceiptPaper.a5)),
+                const SizedBox(width: 4),
+                ChoiceChip(label: const Text('80mm'), selected: _paper == ReceiptPaper.thermal80, onSelected: (_) => setState(() => _paper = ReceiptPaper.thermal80)),
+                const SizedBox(width: 4),
+                ChoiceChip(label: const Text('58mm'), selected: _paper == ReceiptPaper.thermal58, onSelected: (_) => setState(() => _paper = ReceiptPaper.thermal58)),
+              ]),
+            ),
             const SizedBox(height: 6),
             Row(children: [
-              Expanded(child: OutlinedButton.icon(icon: const Icon(Icons.share), label: Text(tr.t('Aika PDF', 'Share PDF')), onPressed: () => isSale ? ReceiptService.shareReceipt(paper: _paper, shop: shop, sale: sale!, items: widget.saleItems ?? []) : ReceiptService.sharePurchaseInvoice(paper: _paper, shop: shop, po: po!, items: widget.poItems ?? []))),
+              Expanded(child: OutlinedButton.icon(icon: const Icon(Icons.share), label: Text(tr.t('Aika PDF', 'Share PDF')), onPressed: () => isSale ? ReceiptService.shareReceipt(paper: _paper, style: _style, shop: shop, sale: sale!, items: widget.saleItems ?? []) : ReceiptService.sharePurchaseInvoice(paper: _paper, style: _style, shop: shop, po: po!, items: widget.poItems ?? []))),
               const SizedBox(width: 8),
-              Expanded(child: FilledButton.icon(icon: const Icon(Icons.print), label: Text(tr.t('Buga (Print)', 'Print')), onPressed: () => isSale ? ReceiptService.printReceipt(paper: _paper, shop: shop, sale: sale!, items: widget.saleItems ?? []) : ReceiptService.printPurchaseInvoice(paper: _paper, shop: shop, po: po!, items: widget.poItems ?? []))),
+              Expanded(child: FilledButton.icon(icon: const Icon(Icons.print), label: Text(tr.t('Buga (Print)', 'Print')), onPressed: () => isSale ? ReceiptService.printReceipt(paper: _paper, style: _style, shop: shop, sale: sale!, items: widget.saleItems ?? []) : ReceiptService.printPurchaseInvoice(paper: _paper, style: _style, shop: shop, po: po!, items: widget.poItems ?? []))),
             ]),
           ]),
         ),
@@ -394,7 +456,8 @@ class _ReportsPageState extends State<ReportsPage> {
   OpenCloseReport? _oc;
   String _salesQuery = '';
   String _poQuery = '';
-  int _preset = 0; // 0: Today, 1: 7 Days, 2: Month, 3: All, 4: Custom
+  String _dateFmt = 'dd/MM/yyyy HH:mm';
+  int _preset = 0;
   late DateTime _fromDt;
   late DateTime _toDt;
 
@@ -426,14 +489,15 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   Future<void> _load() async {
+    final shop = await AmanaDb.instance.getShopSettings();
     final s = await AmanaDb.instance.getSales(query: _salesQuery, from: _preset == 3 ? null : _fromDt, to: _preset == 3 ? null : _toDt);
     final p = await AmanaDb.instance.getPurchaseOrders(query: _poQuery, from: _preset == 3 ? null : _fromDt, to: _preset == 3 ? null : _toDt);
     final pl = await AmanaDb.instance.getProfitLoss(from: _preset == 3 ? null : _fromDt, to: _preset == 3 ? null : _toDt);
     final oc = await AmanaDb.instance.getOpenCloseReport(from: _preset == 3 ? null : _fromDt, to: _preset == 3 ? null : _toDt);
-    if (mounted) setState(() { _sales = s; _pos = p; _pl = pl; _oc = oc; });
+    if (mounted) setState(() { _dateFmt = shop['date_format'] ?? 'dd/MM/yyyy HH:mm'; _sales = s; _pos = p; _pl = pl; _oc = oc; });
   }
 
-  String get _rangeSubtitle => _preset == 3 ? 'All Time' : '${fmtDateTime(_fromDt)}  ->  ${fmtDateTime(_toDt)}';
+  String get _rangeSubtitle => _preset == 3 ? 'All Time' : '${fmtDateTime(_fromDt, _dateFmt)}  ->  ${fmtDateTime(_toDt, _dateFmt)}';
 
   Widget _rangeFilterBar(AppStrings tr) {
     return Container(
@@ -454,30 +518,149 @@ class _ReportsPageState extends State<ReportsPage> {
         ),
         const SizedBox(height: 6),
         Row(children: [
-          Expanded(
-            child: OutlinedButton.icon(
-              icon: const Icon(Icons.date_range, size: 15),
-              label: Text('From: ${fmtDateTime(_fromDt)}', style: const TextStyle(fontSize: 11), overflow: TextOverflow.ellipsis),
-              onPressed: () async {
-                final dt = await pickDateTime(context, _fromDt);
-                if (dt != null && mounted) { setState(() { _preset = 4; _fromDt = dt; }); _load(); }
-              },
-            ),
-          ),
+          Expanded(child: OutlinedButton.icon(icon: const Icon(Icons.date_range, size: 15), label: Text('From: ${fmtDateTime(_fromDt, _dateFmt)}', style: const TextStyle(fontSize: 10), overflow: TextOverflow.ellipsis), onPressed: () async { final dt = await pickDateTime(context, _fromDt); if (dt != null && mounted) { setState(() { _preset = 4; _fromDt = dt; }); _load(); } })),
           const SizedBox(width: 6),
-          Expanded(
-            child: OutlinedButton.icon(
-              icon: const Icon(Icons.date_range, size: 15),
-              label: Text('To: ${fmtDateTime(_toDt)}', style: const TextStyle(fontSize: 11), overflow: TextOverflow.ellipsis),
-              onPressed: () async {
-                final dt = await pickDateTime(context, _toDt);
-                if (dt != null && mounted) { setState(() { _preset = 4; _toDt = dt; }); _load(); }
-              },
-            ),
-          ),
+          Expanded(child: OutlinedButton.icon(icon: const Icon(Icons.date_range, size: 15), label: Text('To: ${fmtDateTime(_toDt, _dateFmt)}', style: const TextStyle(fontSize: 10), overflow: TextOverflow.ellipsis), onPressed: () async { final dt = await pickDateTime(context, _toDt); if (dt != null && mounted) { setState(() { _preset = 4; _toDt = dt; }); _load(); } })),
         ]),
       ]),
     );
+  }
+
+  Future<void> _selectAndPreviewProfitLoss(ProfitLossSummary pl) async {
+    final tr = widget.tr;
+    final options = [
+      ('Total Sales Revenue', fmtPlainMoney(pl.sales), true),
+      ('Cost of Goods Sold (WAC)', fmtPlainMoney(pl.cogs), true),
+      ('Gross Profit', fmtPlainMoney(pl.grossProfit), true),
+      ('Operating Expenses', fmtPlainMoney(pl.expenses), true),
+      ('Total Purchases', fmtPlainMoney(pl.purchases), true),
+    ];
+    final selected = List<bool>.filled(options.length, true);
+    bool showNet = true;
+
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setD) => AlertDialog(
+        title: Text(tr.t('Zaɓi abin da za a nuna a Profit/Loss', 'Select Profit/Loss Rows')),
+        content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ...options.asMap().entries.map((e) => CheckboxListTile(dense: true, title: Text(e.value.$1, style: const TextStyle(fontSize: 13)), value: selected[e.key], onChanged: (v) => setD(() => selected[e.key] = v ?? true))),
+          CheckboxListTile(dense: true, title: const Text('Net Profit / Loss', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)), value: showNet, onChanged: (v) => setD(() => showNet = v ?? true)),
+        ])),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr.cancel)),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr.t('Duba (Preview)', 'Preview'))),
+        ],
+      )),
+    );
+    if (go != true || !mounted) return;
+
+    final rows = <List<String>>[];
+    int sn = 1;
+    for (int i = 0; i < options.length; i++) {
+      if (selected[i]) {
+        rows.add(['${sn++}', options[i].$1, options[i].$2]);
+      }
+    }
+    await showReportPreview(
+      context,
+      tr,
+      title: 'PROFIT & LOSS REPORT',
+      subtitle: _rangeSubtitle,
+      headers: ['S/N', 'Description', 'Amount (NGN)'],
+      rows: rows,
+      summaryLines: showNet ? [(label: pl.netProfit >= 0 ? 'NET PROFIT:' : 'NET LOSS:', value: fmtMoney(pl.netProfit), bold: true)] : [],
+    );
+  }
+
+  Future<void> _selectAndPreviewOpenClose(OpenCloseReport oc) async {
+    final tr = widget.tr;
+    bool cSn = true, cItem = true, cOpenQty = true, cOpenAmt = true, cPrice = true, cCloseQty = true, cCloseAmt = true, cCash = true;
+    final itemChecked = List<bool>.filled(oc.items.length, true);
+
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setD) => AlertDialog(
+        title: Text(tr.t('Zaɓi Columns & Items (Open/Close)', 'Select Columns & Items')),
+        content: SizedBox(
+          width: double.maxFinite,
+          height: 390,
+          child: ListView(children: [
+            Text(tr.t('Zaɓi Columns:', 'Select Columns:'), style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+            Wrap(spacing: 4, children: [
+              FilterChip(label: const Text('S/N'), selected: cSn, onSelected: (v) => setD(() => cSn = v)),
+              FilterChip(label: const Text('Item'), selected: cItem, onSelected: (v) => setD(() => cItem = v)),
+              FilterChip(label: const Text('Open Qty'), selected: cOpenQty, onSelected: (v) => setD(() => cOpenQty = v)),
+              FilterChip(label: const Text('Open Amt'), selected: cOpenAmt, onSelected: (v) => setD(() => cOpenAmt = v)),
+              FilterChip(label: const Text('Price'), selected: cPrice, onSelected: (v) => setD(() => cPrice = v)),
+              FilterChip(label: const Text('Close Qty'), selected: cCloseQty, onSelected: (v) => setD(() => cCloseQty = v)),
+              FilterChip(label: const Text('Close Amt'), selected: cCloseAmt, onSelected: (v) => setD(() => cCloseAmt = v)),
+              FilterChip(label: const Text('Amt In/Out'), selected: cCash, onSelected: (v) => setD(() => cCash = v)),
+            ]),
+            const Divider(),
+            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+              Text(tr.t('Zaɓi Items:', 'Select Items:'), style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+              TextButton(onPressed: () {
+                final allTrue = itemChecked.every((x) => x);
+                setD(() { for (int i = 0; i < itemChecked.length; i++) { itemChecked[i] = !allTrue; } });
+              }, child: Text(tr.t('Zaɓi Duka', 'Toggle All'))),
+            ]),
+            ...oc.items.asMap().entries.map((e) => CheckboxListTile(
+                  dense: true,
+                  title: Text('${e.key + 1}. ${e.value.name}', style: const TextStyle(fontSize: 12)),
+                  value: itemChecked[e.key],
+                  onChanged: (v) => setD(() => itemChecked[e.key] = v ?? true),
+                )),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr.cancel)),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr.t('Duba (Preview)', 'Preview'))),
+        ],
+      )),
+    );
+    if (go != true || !mounted) return;
+
+    final headers = <String>[
+      if (cSn) 'S/N',
+      if (cItem) 'Item',
+      if (cOpenQty) 'Open Qty',
+      if (cOpenAmt) 'Open Amt',
+      if (cPrice) 'Price',
+      if (cCloseQty) 'Close Qty',
+      if (cCloseAmt) 'Close Amt',
+    ];
+    if (headers.isEmpty) return;
+
+    final rows = <List<String>>[];
+    double sumOpen = 0, sumClose = 0;
+    int sn = 1;
+    for (int i = 0; i < oc.items.length; i++) {
+      if (!itemChecked[i]) continue;
+      final it = oc.items[i];
+      sumOpen += it.openAmount;
+      sumClose += it.closeAmount;
+      rows.add([
+        if (cSn) '${sn++}',
+        if (cItem) it.name,
+        if (cOpenQty) fmtQty(it.openQty),
+        if (cOpenAmt) fmtPlainMoney(it.openAmount),
+        if (cPrice) fmtPlainMoney(it.price),
+        if (cCloseQty) fmtQty(it.closeQty),
+        if (cCloseAmt) fmtPlainMoney(it.closeAmount),
+      ]);
+    }
+
+    final summary = <({String label, String value, bool bold})>[
+      if (cOpenAmt) (label: 'Total Open Amount:', value: fmtMoney(sumOpen), bold: false),
+      if (cCloseAmt) (label: 'Total Close Amount:', value: fmtMoney(sumClose), bold: true),
+      if (cCash) ...[
+        (label: 'Amount In (Sales + Debt):', value: fmtMoney(oc.amountIn), bold: false),
+        (label: 'Amount Out (Purchase + Exp):', value: fmtMoney(oc.amountOut), bold: false),
+        (label: 'Net Cash:', value: fmtMoney(oc.netCash), bold: true),
+      ],
+    ];
+
+    await showReportPreview(context, tr, title: 'OPEN & CLOSE REPORT', subtitle: _rangeSubtitle, headers: headers, rows: rows, summaryLines: summary);
   }
 
   Future<void> _editSaleDialog(SaleRecord sale) async {
@@ -497,7 +680,7 @@ class _ReportsPageState extends State<ReportsPage> {
     await showDialog(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, setD) {
       final sub = lines.fold<double>(0, (s, l) => s + l.lineTotal);
       final total = (sub - parseNum(discCtrl.text)) < 0 ? 0.0 : (sub - parseNum(discCtrl.text));
-      final rem = (total - parseNum(paidCtrl.text)) > 0 ? (total - parseNum(paidCtrl.text)) : 0.0;
+      final rem = total - parseNum(paidCtrl.text);
       return AlertDialog(
         title: Text('${tr.edit}: ${sale.receiptNo}'),
         content: SizedBox(width: double.maxFinite, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -505,7 +688,7 @@ class _ReportsPageState extends State<ReportsPage> {
           const SizedBox(height: 6),
           Row(children: [
             Expanded(child: TextField(controller: invCtrl, decoration: const InputDecoration(labelText: 'Invoice', isDense: true))),
-            TextButton.icon(icon: const Icon(Icons.calendar_month, size: 16), label: Text(fmtDateTime(dt), style: const TextStyle(fontSize: 11)), onPressed: () async { final p = await pickDateTime(ctx, dt); if (p != null) setD(() => dt = p); }),
+            TextButton.icon(icon: const Icon(Icons.calendar_month, size: 16), label: Text(fmtDateTime(dt, _dateFmt), style: const TextStyle(fontSize: 11)), onPressed: () async { final p = await pickDateTime(ctx, dt); if (p != null) setD(() => dt = p); }),
           ]),
           const Divider(),
           ...lines.asMap().entries.map((e) => ListTile(
@@ -514,8 +697,8 @@ class _ReportsPageState extends State<ReportsPage> {
             subtitle: Text('${fmtQty(e.value.qty)} x ${fmtMoney(e.value.unitPrice)}'),
             trailing: Row(mainAxisSize: MainAxisSize.min, children: [
               IconButton(icon: const Icon(Icons.edit, size: 18), onPressed: () async {
-                final qC = TextEditingController(text: fmtQty(e.value.qty)), pC = TextEditingController(text: e.value.unitPrice.toStringAsFixed(0));
-                await showDialog(context: ctx, builder: (dCtx) => AlertDialog(title: Text(e.value.product.name), content: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: qC, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Qty')), TextField(controller: pC, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Price'))]), actions: [TextButton(onPressed: () => Navigator.pop(dCtx), child: Text(tr.cancel)), FilledButton(onPressed: () { if (parseNum(qC.text) > 0) setD(() { e.value.qty = parseNum(qC.text); e.value.unitPrice = parseNum(pC.text); }); Navigator.pop(dCtx); }, child: Text(tr.save))]));
+                final qC = TextEditingController(text: fmtQty(e.value.qty)), pC = TextEditingController(text: e.value.unitPrice > 0 ? e.value.unitPrice.toStringAsFixed(0) : '');
+                await showDialog(context: ctx, builder: (dCtx) => AlertDialog(title: Text(e.value.product.name), content: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: qC, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Qty')), TextField(controller: pC, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Price', hintText: '0'))]), actions: [TextButton(onPressed: () => Navigator.pop(dCtx), child: Text(tr.cancel)), FilledButton(onPressed: () { if (parseNum(qC.text) > 0) setD(() { e.value.qty = parseNum(qC.text); e.value.unitPrice = parseNum(pC.text); }); Navigator.pop(dCtx); }, child: Text(tr.save))]));
               }),
               IconButton(icon: const Icon(Icons.delete, size: 18, color: Colors.red), onPressed: () => setD(() => lines.removeAt(e.key))),
             ]),
@@ -562,7 +745,7 @@ class _ReportsPageState extends State<ReportsPage> {
 
     await showDialog(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, setD) {
       final total = lines.fold<double>(0, (s, l) => s + l.lineCostTotal);
-      final rem = (total - parseNum(paidCtrl.text)) > 0 ? (total - parseNum(paidCtrl.text)) : 0.0;
+      final rem = total - parseNum(paidCtrl.text);
       return AlertDialog(
         title: Text('${tr.edit}: ${po.poNumber}'),
         content: SizedBox(width: double.maxFinite, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -570,7 +753,7 @@ class _ReportsPageState extends State<ReportsPage> {
           const SizedBox(height: 6),
           Row(children: [
             Expanded(child: TextField(controller: invCtrl, decoration: const InputDecoration(labelText: 'Invoice', isDense: true))),
-            TextButton.icon(icon: const Icon(Icons.calendar_month, size: 16), label: Text(fmtDateTime(dt), style: const TextStyle(fontSize: 11)), onPressed: () async { final p = await pickDateTime(ctx, dt); if (p != null) setD(() => dt = p); }),
+            TextButton.icon(icon: const Icon(Icons.calendar_month, size: 16), label: Text(fmtDateTime(dt, _dateFmt), style: const TextStyle(fontSize: 11)), onPressed: () async { final p = await pickDateTime(ctx, dt); if (p != null) setD(() => dt = p); }),
           ]),
           const Divider(),
           ...lines.asMap().entries.map((e) => ListTile(
@@ -579,8 +762,8 @@ class _ReportsPageState extends State<ReportsPage> {
             subtitle: Text('${fmtQty(e.value.qty)} x ${fmtMoney(e.value.unitCost)}'),
             trailing: Row(mainAxisSize: MainAxisSize.min, children: [
               IconButton(icon: const Icon(Icons.edit, size: 18), onPressed: () async {
-                final qC = TextEditingController(text: fmtQty(e.value.qty)), cC = TextEditingController(text: e.value.unitCost.toStringAsFixed(0));
-                await showDialog(context: ctx, builder: (dCtx) => AlertDialog(title: Text(e.value.product.name), content: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: qC, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Qty')), TextField(controller: cC, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Cost'))]), actions: [TextButton(onPressed: () => Navigator.pop(dCtx), child: Text(tr.cancel)), FilledButton(onPressed: () { if (parseNum(qC.text) > 0) setD(() { e.value.qty = parseNum(qC.text); e.value.unitCost = parseNum(cC.text); }); Navigator.pop(dCtx); }, child: Text(tr.save))]));
+                final qC = TextEditingController(text: fmtQty(e.value.qty)), cC = TextEditingController(text: e.value.unitCost > 0 ? e.value.unitCost.toStringAsFixed(0) : '');
+                await showDialog(context: ctx, builder: (dCtx) => AlertDialog(title: Text(e.value.product.name), content: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: qC, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Qty')), TextField(controller: cC, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Cost', hintText: '0'))]), actions: [TextButton(onPressed: () => Navigator.pop(dCtx), child: Text(tr.cancel)), FilledButton(onPressed: () { if (parseNum(qC.text) > 0) setD(() { e.value.qty = parseNum(qC.text); e.value.unitCost = parseNum(cC.text); }); Navigator.pop(dCtx); }, child: Text(tr.save))]));
               }),
               IconButton(icon: const Icon(Icons.delete, size: 18, color: Colors.red), onPressed: () => setD(() => lines.removeAt(e.key))),
             ]),
@@ -615,7 +798,7 @@ class _ReportsPageState extends State<ReportsPage> {
     final salesRem = _sales.fold<double>(0, (s, x) => s + x.balanceAdded);
     final poTotal = _pos.fold<double>(0, (s, x) => s + x.totalAmount);
     final poPaid = _pos.fold<double>(0, (s, x) => s + x.amountPaid);
-    final poRem = (poTotal - poPaid) > 0 ? (poTotal - poPaid) : 0.0;
+    final poRem = poTotal - poPaid;
     final pl = _pl;
     final oc = _oc;
 
@@ -644,7 +827,7 @@ class _ReportsPageState extends State<ReportsPage> {
                     Card(color: const Color(0xFFE8F5E9), child: Padding(padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                       Text('${tr.t("Jimilla", "Total")}: ${fmtMoney(salesTotal)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                       Text('${tr.t("Biya", "Paid")}: ${fmtMoney(salesPaid)}', style: const TextStyle(fontSize: 12, color: Color(0xFF0D6E4F))),
-                      Text('${tr.t("Bashi", "Bal")}: ${fmtMoney(salesRem)}', style: const TextStyle(fontSize: 12, color: Colors.red, fontWeight: FontWeight.bold)),
+                      Text('${tr.t("Bashi", "Bal")}: ${fmtMoney(salesRem)}', style: TextStyle(fontSize: 12, color: salesRem > 0 ? Colors.red : const Color(0xFF0D6E4F), fontWeight: FontWeight.bold)),
                     ]))),
                   ]),
                 ),
@@ -657,7 +840,7 @@ class _ReportsPageState extends State<ReportsPage> {
                         margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                         child: ListTile(
                           title: Text('${i + 1}. ${s.receiptNo} • ${s.customerName}', style: const TextStyle(fontWeight: FontWeight.bold)),
-                          subtitle: Text('${fmtIso(s.createdAt)} • Cashier: ${s.staffName}\n${tr.t("Jimilla", "Total")}: ${fmtMoney(s.total)} | ${tr.t("Biya", "Paid")}: ${fmtMoney(s.amountPaid)} | ${tr.t("Saura", "Bal")}: ${fmtMoney(s.balanceAdded)}'),
+                          subtitle: Text('${fmtIso(s.createdAt, _dateFmt)} • Cashier: ${s.staffName}\n${tr.t("Jimilla", "Total")}: ${fmtMoney(s.total)} | ${tr.t("Biya", "Paid")}: ${fmtMoney(s.amountPaid)} | ${tr.t("Saura", "Bal")}: ${fmtMoney(s.balanceAdded)}'),
                           isThreeLine: true,
                           trailing: PopupMenuButton<String>(
                             onSelected: (v) async {
@@ -682,7 +865,7 @@ class _ReportsPageState extends State<ReportsPage> {
                     Card(color: const Color(0xFFE8F5E9), child: Padding(padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                       Text('${tr.t("Jimilla", "Total")}: ${fmtMoney(poTotal)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                       Text('${tr.t("Biya", "Paid")}: ${fmtMoney(poPaid)}', style: const TextStyle(fontSize: 12, color: Color(0xFF0D6E4F))),
-                      Text('${tr.t("Saura", "Bal")}: ${fmtMoney(poRem)}', style: const TextStyle(fontSize: 12, color: Colors.red, fontWeight: FontWeight.bold)),
+                      Text('${tr.t("Saura", "Bal")}: ${fmtMoney(poRem)}', style: TextStyle(fontSize: 12, color: poRem > 0 ? Colors.red : const Color(0xFF0D6E4F), fontWeight: FontWeight.bold)),
                     ]))),
                   ]),
                 ),
@@ -691,12 +874,12 @@ class _ReportsPageState extends State<ReportsPage> {
                     itemCount: _pos.length,
                     itemBuilder: (_, i) {
                       final po = _pos[i];
-                      final rem = (po.totalAmount - po.amountPaid) > 0 ? (po.totalAmount - po.amountPaid) : 0.0;
+                      final rem = po.totalAmount - po.amountPaid;
                       return Card(
                         margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                         child: ListTile(
                           title: Text('${i + 1}. ${po.poNumber} • ${po.supplierName}', style: const TextStyle(fontWeight: FontWeight.bold)),
-                          subtitle: Text('${fmtIso(po.createdAt)} • ${po.status.toUpperCase()}\n${tr.t("Jimilla", "Total")}: ${fmtMoney(po.totalAmount)} | ${tr.t("Biya", "Paid")}: ${fmtMoney(po.amountPaid)} | ${tr.t("Saura", "Bal")}: ${fmtMoney(rem)}'),
+                          subtitle: Text('${fmtIso(po.createdAt, _dateFmt)} • ${po.status.toUpperCase()}\n${tr.t("Jimilla", "Total")}: ${fmtMoney(po.totalAmount)} | ${tr.t("Biya", "Paid")}: ${fmtMoney(po.amountPaid)} | ${tr.t("Saura", "Bal")}: ${fmtMoney(rem)}'),
                           isThreeLine: true,
                           trailing: PopupMenuButton<String>(
                             onSelected: (v) async {
@@ -739,24 +922,8 @@ class _ReportsPageState extends State<ReportsPage> {
                       const SizedBox(height: 12),
                       FilledButton.icon(
                         icon: const Icon(Icons.print),
-                        label: Text(tr.t('Preview / Print Profit & Loss', 'Preview / Print Profit & Loss')),
-                        onPressed: () => showReportPreview(
-                          context,
-                          tr,
-                          title: 'PROFIT & LOSS REPORT',
-                          subtitle: _rangeSubtitle,
-                          headers: ['S/N', 'Description', 'Amount (NGN)'],
-                          rows: [
-                            ['1', 'Total Sales Revenue', fmtPlainMoney(pl.sales)],
-                            ['2', 'Cost of Goods Sold (WAC)', fmtPlainMoney(pl.cogs)],
-                            ['3', 'Gross Profit', fmtPlainMoney(pl.grossProfit)],
-                            ['4', 'Operating Expenses', fmtPlainMoney(pl.expenses)],
-                            ['5', 'Total Purchases', fmtPlainMoney(pl.purchases)],
-                          ],
-                          summaryLines: [
-                            (label: pl.netProfit >= 0 ? 'NET PROFIT:' : 'NET LOSS:', value: fmtMoney(pl.netProfit), bold: true),
-                          ],
-                        ),
+                        label: Text(tr.t('Zaɓi & Preview / Print Profit & Loss', 'Select & Preview / Print')),
+                        onPressed: () => _selectAndPreviewProfitLoss(pl),
                       ),
                     ]),
               oc == null
@@ -764,31 +931,8 @@ class _ReportsPageState extends State<ReportsPage> {
                   : ListView(padding: const EdgeInsets.all(12), children: [
                       FilledButton.icon(
                         icon: const Icon(Icons.print),
-                        label: Text(tr.t('Preview / Print Open & Close', 'Preview / Print Open & Close')),
-                        onPressed: () => showReportPreview(
-                          context,
-                          tr,
-                          title: 'OPEN & CLOSE STOCK REPORT',
-                          subtitle: _rangeSubtitle,
-                          headers: ['S/N', 'Item', 'Open Qty/Amt', 'Price', 'Close Qty/Amt'],
-                          rows: oc.items.asMap().entries.map((e) {
-                            final it = e.value;
-                            return [
-                              '${e.key + 1}',
-                              it.name,
-                              '${fmtQty(it.openQty)}\n${fmtPlainMoney(it.openAmount)}',
-                              fmtPlainMoney(it.price),
-                              '${fmtQty(it.closeQty)}\n${fmtPlainMoney(it.closeAmount)}',
-                            ];
-                          }).toList(),
-                          summaryLines: [
-                            (label: 'Total Open Amount:', value: fmtMoney(oc.totalOpenAmount), bold: false),
-                            (label: 'Total Close Amount:', value: fmtMoney(oc.totalCloseAmount), bold: true),
-                            (label: 'Amount In (Sales + Debt):', value: fmtMoney(oc.amountIn), bold: false),
-                            (label: 'Amount Out (Purchase + Exp):', value: fmtMoney(oc.amountOut), bold: false),
-                            (label: 'Net Cash:', value: fmtMoney(oc.netCash), bold: true),
-                          ],
-                        ),
+                        label: Text(tr.t('Zaɓi Columns/Items & Preview / Print', 'Select Columns/Items & Print')),
+                        onPressed: () => _selectAndPreviewOpenClose(oc),
                       ),
                       const SizedBox(height: 8),
                       Card(
@@ -804,27 +948,25 @@ class _ReportsPageState extends State<ReportsPage> {
                         ])),
                       ),
                       const SizedBox(height: 8),
-                      Card(child: Padding(padding: const EdgeInsets.all(12), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                        Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(tr.t('Open Amount', 'Total Open Amount'), style: const TextStyle(fontSize: 11, color: Colors.black54)), Text(fmtMoney(oc.totalOpenAmount), style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14))]),
-                        Column(crossAxisAlignment: CrossAxisAlignment.end, children: [Text(tr.t('Close Amount', 'Total Close Amount'), style: const TextStyle(fontSize: 11, color: Colors.black54)), Text(fmtMoney(oc.totalCloseAmount), style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Color(0xFF0D6E4F)))]),
-                      ]))),
-                      const SizedBox(height: 8),
-                      ...oc.items.asMap().entries.map((e) {
-                        final it = e.value;
-                        return Card(
-                          margin: const EdgeInsets.symmetric(vertical: 4),
-                          child: Padding(padding: const EdgeInsets.all(10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                              Expanded(child: Text('${e.key + 1}. ${it.name}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14))),
-                              Text('Price: ${fmtMoney(it.price)}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
-                            ]),
-                            const SizedBox(height: 6),
-                            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text('OPEN: ${fmtQty(it.openQty)} ${it.unit}', style: const TextStyle(fontSize: 12)), Text('Amt: ${fmtMoney(it.openAmount)}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600))]),
-                            Text('In: +${fmtQty(it.inQty)}  |  Out: -${fmtQty(it.outQty)}', style: const TextStyle(fontSize: 11, color: Colors.blueGrey)),
-                            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text('CLOSE: ${fmtQty(it.closeQty)} ${it.unit}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0D6E4F))), Text('Amt: ${fmtMoney(it.closeAmount)}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0D6E4F)))]),
-                          ])),
-                        );
-                      }),
+                      Table(
+                        border: TableBorder.all(color: Colors.grey.shade600, width: 0.8),
+                        columnWidths: const {0: FlexColumnWidth(0.8), 1: FlexColumnWidth(2.8), 2: FlexColumnWidth(1.8), 3: FlexColumnWidth(1.8)},
+                        children: [
+                          TableRow(
+                            decoration: const BoxDecoration(color: Color(0xFF0D6E4F)),
+                            children: [_tblHeader('S/N', align: TextAlign.center), _tblHeader('Item'), _tblHeader('Open\nQty/Amt', align: TextAlign.right), _tblHeader('Close\nQty/Amt', align: TextAlign.right)],
+                          ),
+                          ...oc.items.asMap().entries.map((e) {
+                            final it = e.value;
+                            return TableRow(children: [
+                              _tblCell('${e.key + 1}', align: TextAlign.center),
+                              _tblCell('${it.name}\nPrice: ${fmtPlainMoney(it.price)}'),
+                              _tblCell('${fmtQty(it.openQty)}\n${fmtPlainMoney(it.openAmount)}', align: TextAlign.right),
+                              _tblCell('${fmtQty(it.closeQty)}\n${fmtPlainMoney(it.closeAmount)}', align: TextAlign.right, bold: true),
+                            ]);
+                          }),
+                        ],
+                      ),
                     ]),
             ]),
           ),
