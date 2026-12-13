@@ -10,10 +10,41 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:sqflite/sqflite.dart';
 
-String fmtMoney(double amount) => '₦${NumberFormat('#,##0.00').format(amount)}';
-String fmtPlainMoney(double amount) => NumberFormat('#,##0.00').format(amount);
+String fmtMoney(double amount) {
+  if (amount.abs() < 0.005) return '₦0.00';
+  if (amount < 0) return '-₦${NumberFormat('#,##0.00').format(amount.abs())}';
+  return '₦${NumberFormat('#,##0.00').format(amount)}';
+}
+
+String fmtPlainMoney(double amount) {
+  if (amount.abs() < 0.005) return '0.00';
+  if (amount < 0) return '-${NumberFormat('#,##0.00').format(amount.abs())}';
+  return NumberFormat('#,##0.00').format(amount);
+}
+
 String fmtQty(double q) => q == q.roundToDouble() ? q.toInt().toString() : q.toStringAsFixed(2);
 double parseNum(String s) => double.tryParse(s.trim().replaceAll(',', '')) ?? 0.0;
+
+const availableDateFormats = [
+  'dd/MM/yyyy HH:mm',
+  'dd-MM-yyyy hh:mm a',
+  'yyyy-MM-dd HH:mm',
+  'dd MMM yyyy, hh:mm a',
+];
+
+String formatAppDate(DateTime dt, [String pattern = 'dd/MM/yyyy HH:mm']) {
+  try {
+    return DateFormat(pattern).format(dt);
+  } catch (_) {
+    return DateFormat('dd/MM/yyyy HH:mm').format(dt);
+  }
+}
+
+String formatAppIso(String iso, [String pattern = 'dd/MM/yyyy HH:mm']) {
+  final dt = DateTime.tryParse(iso);
+  if (dt == null) return iso;
+  return formatAppDate(dt, pattern);
+}
 
 class AmanaMath {
   static double computeWac({
@@ -416,6 +447,9 @@ class AmanaDb {
     await db.insert('app_settings', {'key': 'shop_phone', 'value': '0800-000-0000'});
     await db.insert('app_settings', {'key': 'shop_address', 'value': 'Kasuwar Sabon Gari'});
     await db.insert('app_settings', {'key': 'sync_url', 'value': ''});
+    await db.insert('app_settings', {'key': 'date_format', 'value': 'dd/MM/yyyy HH:mm'});
+    await db.insert('app_settings', {'key': 'next_sale_inv', 'value': '1'});
+    await db.insert('app_settings', {'key': 'next_purchase_inv', 'value': '1'});
   }
 
   Future<void> _logAndQueue(DatabaseExecutor txn, {required String actorName, required String actorRole, required String action, required String details, required String entityType, required String entityId, required String operation, required Map<String, dynamic> payload}) async {
@@ -429,14 +463,38 @@ class AmanaDb {
     return {for (final r in await db.query('app_settings')) r['key'] as String: r['value'] as String};
   }
 
+  Future<void> setSettingRaw(String key, String value) async {
+    final db = await database;
+    await db.insert('app_settings', {'key': key, 'value': value}, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
   Future<void> saveShopSettings(Map<String, String> values, StaffUser actor) async {
     final db = await database;
     await db.transaction((txn) async {
       for (final e in values.entries) {
         await txn.insert('app_settings', {'key': e.key, 'value': e.value}, conflictAlgorithm: ConflictAlgorithm.replace);
       }
-      await _logAndQueue(txn, actorName: actor.name, actorRole: actor.role.label, action: 'UPDATE_SETTINGS', details: 'An sabunta bayanan shago/sync', entityType: 'settings', entityId: 'shop', operation: 'UPSERT', payload: values);
+      await _logAndQueue(txn, actorName: actor.name, actorRole: actor.role.label, action: 'UPDATE_SETTINGS', details: 'An sabunta bayanan shago/logo', entityType: 'settings', entityId: 'shop', operation: 'UPSERT', payload: {'updated': true});
     });
+  }
+
+  Future<int> _peekNextSeq(DatabaseExecutor db, {required bool isSale}) async {
+    final key = isSale ? 'next_sale_inv' : 'next_purchase_inv';
+    final rows = await db.query('app_settings', where: 'key = ?', whereArgs: [key], limit: 1);
+    if (rows.isNotEmpty) {
+      final parsed = int.tryParse(rows.first['value'] as String);
+      if (parsed != null && parsed >= 1) return parsed;
+    }
+    final tbl = isSale ? 'sales' : 'purchase_orders';
+    final cnt = ((await db.rawQuery('SELECT COUNT(*) AS c FROM $tbl')).first['c'] as num).toInt();
+    return cnt + 1;
+  }
+
+  Future<String> getNextInvoiceNo({required bool isSale}) async {
+    final db = await database;
+    final n = await _peekNextSeq(db, isSale: isSale);
+    final prefix = isSale ? 'INV' : 'PINV';
+    return '$prefix-${n.toString().padLeft(4, '0')}';
   }
 
   Future<StaffUser?> authenticatePin(String pin) async {
@@ -652,7 +710,8 @@ class AmanaDb {
     await db.transaction((txn) async {
       final when = (purchaseDate ?? DateTime.now()).toIso8601String();
       final totalAmount = items.fold<double>(0, (s, l) => s + (l.qty * l.unitCost));
-      final poNumber = (invoiceNo != null && invoiceNo.trim().isNotEmpty) ? invoiceNo.trim() : 'PINV-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}';
+      final seq = await _peekNextSeq(txn, isSale: false);
+      final poNumber = (invoiceNo != null && invoiceNo.trim().isNotEmpty) ? invoiceNo.trim() : 'PINV-${seq.toString().padLeft(4, '0')}';
 
       int supId = supplier?.id ?? 0;
       String supName = supplier?.name ?? (supplierName?.trim().isNotEmpty == true ? supplierName!.trim() : '');
@@ -668,6 +727,7 @@ class AmanaDb {
       }
 
       final poId = await txn.insert('purchase_orders', {'po_number': poNumber, 'supplier_id': supId, 'supplier_name': supName, 'status': receiveNow ? 'received' : 'pending', 'total_amount': totalAmount, 'amount_paid': amountPaid, 'created_at': when, 'received_at': receiveNow ? when : null});
+      await txn.insert('app_settings', {'key': 'next_purchase_inv', 'value': '${seq + 1}'}, conflictAlgorithm: ConflictAlgorithm.replace);
 
       for (final item in items) {
         int prodId = item.product.id ?? 0;
@@ -835,8 +895,8 @@ class AmanaDb {
       }
 
       final total = (subtotal - discount) < 0 ? 0.0 : (subtotal - discount);
-      final paid = amountPaid > total ? total : amountPaid;
-      final balanceAdded = (total - paid) > 0.001 ? (total - paid) : 0.0;
+      final paid = amountPaid;
+      final balanceAdded = total - paid; // Can be negative (-) if paid > total!
 
       int? custId = customer?.id;
       String custName = customer?.name ?? (clientName?.trim().isNotEmpty == true ? clientName!.trim() : '');
@@ -846,13 +906,15 @@ class AmanaDb {
         if (existingCust.isNotEmpty) {
           custId = existingCust.first['id'] as int;
           custName = existingCust.first['name'] as String;
-        } else if (balanceAdded > 0) {
+        } else if (balanceAdded > 0.001) {
           custId = await txn.insert('customers', {'name': custName, 'phone': '', 'address': '', 'balance_due': 0.0, 'created_at': when});
         }
       }
 
-      final receiptNo = (invoiceNo != null && invoiceNo.trim().isNotEmpty) ? invoiceNo.trim() : 'INV-${DateTime.now().millisecondsSinceEpoch.toString().substring(6)}';
+      final seq = await _peekNextSeq(txn, isSale: true);
+      final receiptNo = (invoiceNo != null && invoiceNo.trim().isNotEmpty) ? invoiceNo.trim() : 'INV-${seq.toString().padLeft(4, '0')}';
       final saleId = await txn.insert('sales', {'receipt_no': receiptNo, 'customer_id': custId, 'customer_name': custName, 'staff_id': actor.id, 'staff_name': actor.name, 'payment_method': paymentMethod, 'subtotal': subtotal, 'discount': discount, 'total': total, 'amount_paid': paid, 'balance_added': balanceAdded, 'total_cost': totalCost, 'status': 'completed', 'refunded_by': null, 'created_at': when});
+      await txn.insert('app_settings', {'key': 'next_sale_inv', 'value': '${seq + 1}'}, conflictAlgorithm: ConflictAlgorithm.replace);
 
       for (final line in cart) {
         final prodId = line.product.id ?? 0;
@@ -869,7 +931,7 @@ class AmanaDb {
         createdItems.add(SaleItemRecord.fromMap({...m, 'id': itemId}));
       }
 
-      if (balanceAdded > 0 && custId != null) {
+      if (balanceAdded > 0.001 && custId != null) {
         await txn.rawUpdate('UPDATE customers SET balance_due = balance_due + ? WHERE id = ?', [balanceAdded, custId]);
       }
 
@@ -888,7 +950,7 @@ class AmanaDb {
         final pid = row['product_id'] as int;
         if (pid > 0) await txn.rawUpdate('UPDATE products SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?', [(row['qty'] as num).toDouble(), _now(), pid]);
       }
-      if (sale.balanceAdded > 0 && sale.customerId != null) {
+      if (sale.balanceAdded > 0.001 && sale.customerId != null) {
         await txn.rawUpdate('UPDATE customers SET balance_due = MAX(0, balance_due - ?) WHERE id = ?', [sale.balanceAdded, sale.customerId]);
       }
     }
@@ -943,14 +1005,14 @@ class AmanaDb {
       }
 
       final total = (subtotal - discount) < 0 ? 0.0 : (subtotal - discount);
-      final paid = amountPaid > total ? total : amountPaid;
-      final balanceAdded = (total - paid) > 0.001 ? (total - paid) : 0.0;
+      final paid = amountPaid;
+      final balanceAdded = total - paid;
       final cName = clientName.trim();
       int? custId;
       final exCust = await txn.query('customers', where: 'LOWER(name) = ?', whereArgs: [cName.toLowerCase()], limit: 1);
       if (exCust.isNotEmpty) {
         custId = exCust.first['id'] as int;
-      } else if (balanceAdded > 0) {
+      } else if (balanceAdded > 0.001) {
         custId = await txn.insert('customers', {'name': cName, 'phone': '', 'address': '', 'balance_due': 0.0, 'created_at': when});
       }
 
@@ -972,7 +1034,7 @@ class AmanaDb {
         final itemId = await txn.insert('sale_items', m);
         updatedItems.add(SaleItemRecord.fromMap({...m, 'id': itemId}));
       }
-      if (balanceAdded > 0 && custId != null) await txn.rawUpdate('UPDATE customers SET balance_due = balance_due + ? WHERE id = ?', [balanceAdded, custId]);
+      if (balanceAdded > 0.001 && custId != null) await txn.rawUpdate('UPDATE customers SET balance_due = balance_due + ? WHERE id = ?', [balanceAdded, custId]);
       await _logAndQueue(txn, actorName: actor.name, actorRole: actor.role.label, action: 'EDIT_SALE', details: 'An gyara ciniki $receiptNo', entityType: 'sale', entityId: '$saleId', operation: 'UPDATE', payload: {'sale_id': saleId, 'total': total});
       updatedSale = SaleRecord(id: saleId, receiptNo: receiptNo, customerId: custId, customerName: cName, staffId: actor.id, staffName: actor.name, paymentMethod: paymentMethod, subtotal: subtotal, discount: discount, total: total, amountPaid: paid, balanceAdded: balanceAdded, totalCost: totalCost, status: 'completed', createdAt: when);
     });
@@ -1002,7 +1064,6 @@ class AmanaDb {
   }
 
   Future<List<SaleItemRecord>> getSaleItems(int saleId) async => (await (await database).query('sale_items', where: 'sale_id = ?', whereArgs: [saleId])).map(SaleItemRecord.fromMap).toList();
-
   Future<List<ExpenseRecord>> getExpenses() async => (await (await database).query('expenses', orderBy: 'id DESC', limit: 100)).map(ExpenseRecord.fromMap).toList();
 
   Future<void> addExpense({required String category, required String description, required double amount, required StaffUser actor}) async {
@@ -1107,11 +1168,7 @@ class AmanaDb {
   Future<String> exportOutboxJson() async {
     final pending = await getOutbox(onlyPending: true);
     final settings = await getShopSettings();
-    return jsonEncode({
-      'exported_at': _now(),
-      'shop_name': settings['shop_name'] ?? 'AMANA',
-      'events': pending.map((e) => {'id': e.id, 'entity_type': e.entityType, 'entity_id': e.entityId, 'operation': e.operation, 'payload': jsonDecode(e.payloadJson), 'created_at': e.createdAt}).toList(),
-    });
+    return jsonEncode({'exported_at': _now(), 'shop_name': settings['shop_name'] ?? 'AMANA', 'events': pending.map((e) => {'id': e.id, 'entity_type': e.entityType, 'entity_id': e.entityId, 'operation': e.operation, 'payload': jsonDecode(e.payloadJson), 'created_at': e.createdAt}).toList()});
   }
 
   Future<void> markAllOutboxSynced() async {
@@ -1190,61 +1247,98 @@ class AmanaDb {
   }
 }
 
-enum ReceiptPaper { thermal80, thermal58, a4 }
+enum ReceiptPaper { a4, a5, thermal80, thermal58 }
+enum InvoiceStyle { classic, modern, compact }
 
 class ReceiptService {
-  static String _money(double v) => 'NGN ${NumberFormat('#,##0.00').format(v)}';
-  static String _num(double v) => NumberFormat('#,##0.00').format(v);
+  static String _money(double v) => v < 0 ? '-NGN ${NumberFormat('#,##0.00').format(v.abs())}' : 'NGN ${NumberFormat('#,##0.00').format(v)}';
+  static String _num(double v) => v < 0 ? '-${NumberFormat('#,##0.00').format(v.abs())}' : NumberFormat('#,##0.00').format(v);
+
+  static pw.MemoryImage? _decodeLogo(Map<String, String> shop) {
+    final b64 = (shop['shop_logo_b64'] ?? '').trim();
+    if (b64.isEmpty) return null;
+    try {
+      return pw.MemoryImage(base64Decode(b64));
+    } catch (_) {
+      return null;
+    }
+  }
 
   static pw.Widget _cell(String text, double size, {bool bold = false, pw.TextAlign align = pw.TextAlign.left}) {
     return pw.Padding(padding: const pw.EdgeInsets.all(4), child: pw.Text(text, textAlign: align, style: pw.TextStyle(fontSize: size, fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal)));
   }
 
-  static Future<Uint8List> buildReceiptPdf({required ReceiptPaper paper, required Map<String, String> shop, required SaleRecord sale, required List<SaleItemRecord> items}) async {
+  static PdfPageFormat _formatFor(ReceiptPaper paper) => switch (paper) {
+        ReceiptPaper.a4 => PdfPageFormat.a4,
+        ReceiptPaper.a5 => PdfPageFormat.a5,
+        ReceiptPaper.thermal80 => PdfPageFormat.roll80,
+        ReceiptPaper.thermal58 => PdfPageFormat.roll57,
+      };
+
+  static pw.Widget _headerBlock(Map<String, String> shop, String docTitle, InvoiceStyle style, double baseSize, double titleSize, pw.MemoryImage? logo) {
+    final name = shop['shop_name'] ?? 'AMANA BUSINESS MANAGER';
+    final addr = shop['shop_address'] ?? '';
+    final phone = shop['shop_phone'] ?? '';
+    if (style == InvoiceStyle.modern) {
+      return pw.Container(
+        padding: const pw.EdgeInsets.all(8),
+        color: PdfColor.fromInt(0xFF0D6E4F),
+        child: pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+          if (logo != null) pw.Container(width: 40, height: 40, margin: const pw.EdgeInsets.only(right: 8), child: pw.Image(logo, fit: pw.BoxFit.contain)),
+          pw.Expanded(child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+            pw.Text(name, style: pw.TextStyle(fontSize: titleSize - 1, fontWeight: pw.FontWeight.bold, color: PdfColors.white)),
+            if (addr.isNotEmpty) pw.Text(addr, style: pw.TextStyle(fontSize: baseSize - 1, color: PdfColors.white)),
+            if (phone.isNotEmpty) pw.Text('Tel: $phone', style: pw.TextStyle(fontSize: baseSize - 1, color: PdfColors.white)),
+          ])),
+          pw.Text(docTitle, style: pw.TextStyle(fontSize: baseSize + 1, fontWeight: pw.FontWeight.bold, color: PdfColors.white)),
+        ]),
+      );
+    }
+    return pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.center, children: [
+      if (logo != null) pw.Container(width: 48, height: 48, margin: const pw.EdgeInsets.only(bottom: 4), child: pw.Image(logo, fit: pw.BoxFit.contain)),
+      pw.Text(name, style: pw.TextStyle(fontSize: titleSize, fontWeight: pw.FontWeight.bold)),
+      if (addr.isNotEmpty) pw.Text(addr, style: pw.TextStyle(fontSize: baseSize - 1)),
+      if (phone.isNotEmpty) pw.Text('Tel: $phone', style: pw.TextStyle(fontSize: baseSize - 1)),
+      pw.SizedBox(height: 4),
+      pw.Divider(thickness: 0.8),
+      pw.Text(docTitle, style: pw.TextStyle(fontSize: baseSize + 1, fontWeight: pw.FontWeight.bold)),
+    ]);
+  }
+
+  static Future<Uint8List> buildReceiptPdf({required ReceiptPaper paper, InvoiceStyle style = InvoiceStyle.classic, required Map<String, String> shop, required SaleRecord sale, required List<SaleItemRecord> items}) async {
     final doc = pw.Document();
-    final format = switch (paper) { ReceiptPaper.thermal80 => PdfPageFormat.roll80, ReceiptPaper.thermal58 => PdfPageFormat.roll57, ReceiptPaper.a4 => PdfPageFormat.a4 };
-    final isThermal = paper != ReceiptPaper.a4;
-    final baseSize = paper == ReceiptPaper.thermal58 ? 8.0 : (isThermal ? 9.5 : 10.5);
-    final titleSize = paper == ReceiptPaper.thermal58 ? 11.0 : (isThermal ? 13.0 : 18.0);
-    final dateStr = sale.createdAt.length >= 16 ? sale.createdAt.substring(0, 16).replaceAll('T', ' ') : sale.createdAt;
+    final isThermal = paper == ReceiptPaper.thermal80 || paper == ReceiptPaper.thermal58;
+    final baseSize = paper == ReceiptPaper.thermal58 ? 7.5 : (isThermal ? 9.0 : 10.0);
+    final titleSize = paper == ReceiptPaper.thermal58 ? 10.5 : (isThermal ? 12.5 : 17.0);
+    final dateFmt = shop['date_format'] ?? 'dd/MM/yyyy HH:mm';
+    final dateStr = formatAppIso(sale.createdAt, dateFmt);
+    final logo = _decodeLogo(shop);
+
     doc.addPage(pw.Page(
-      pageFormat: format,
-      margin: isThermal ? const pw.EdgeInsets.all(8) : const pw.EdgeInsets.all(28),
+      pageFormat: _formatFor(paper),
+      margin: isThermal ? const pw.EdgeInsets.all(6) : const pw.EdgeInsets.all(24),
       build: (_) => pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: [
-        pw.Center(child: pw.Text(shop['shop_name'] ?? 'AMANA BUSINESS MANAGER', style: pw.TextStyle(fontSize: titleSize, fontWeight: pw.FontWeight.bold))),
-        pw.Center(child: pw.Text(shop['shop_address'] ?? '', style: pw.TextStyle(fontSize: baseSize - 1))),
-        pw.Center(child: pw.Text('Tel: ${shop['shop_phone'] ?? ''}', style: pw.TextStyle(fontSize: baseSize - 1))),
+        _headerBlock(shop, 'SALES INVOICE', style, baseSize, titleSize, logo),
         pw.SizedBox(height: 6),
-        pw.Divider(thickness: 0.8),
-        pw.Center(child: pw.Text('SALES INVOICE', style: pw.TextStyle(fontSize: baseSize + 1, fontWeight: pw.FontWeight.bold))),
         pw.Text('Invoice: ${sale.receiptNo}', style: pw.TextStyle(fontSize: baseSize, fontWeight: pw.FontWeight.bold)),
         pw.Text('Date: $dateStr', style: pw.TextStyle(fontSize: baseSize)),
         pw.Text('Client: ${sale.customerName} | ${sale.paymentMethod}', style: pw.TextStyle(fontSize: baseSize)),
         pw.Text('Cashier: ${sale.staffName}', style: pw.TextStyle(fontSize: baseSize)),
         pw.SizedBox(height: 6),
-        if (isThermal) ...[
-          pw.Divider(thickness: 0.8),
-          ...items.asMap().entries.map((e) => pw.Padding(padding: const pw.EdgeInsets.symmetric(vertical: 2), child: pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
-            pw.Expanded(child: pw.Text('${e.key + 1}. ${e.value.productName}\n   ${fmtQty(e.value.qty)} x ${_num(e.value.unitPrice)}', style: pw.TextStyle(fontSize: baseSize))),
-            pw.Text(_num(e.value.qty * e.value.unitPrice), style: pw.TextStyle(fontSize: baseSize)),
-          ]))),
-          pw.Divider(thickness: 0.8),
-        ] else ...[
-          pw.Table(
-            border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey600),
-            columnWidths: const {0: pw.FlexColumnWidth(0.9), 1: pw.FlexColumnWidth(4.0), 2: pw.FlexColumnWidth(1.3), 3: pw.FlexColumnWidth(2.2), 4: pw.FlexColumnWidth(2.4)},
-            children: [
-              pw.TableRow(decoration: const pw.BoxDecoration(color: PdfColors.grey200), children: [_cell('S/N', baseSize, bold: true, align: pw.TextAlign.center), _cell('Item', baseSize, bold: true), _cell('Qty', baseSize, bold: true, align: pw.TextAlign.center), _cell('Price', baseSize, bold: true, align: pw.TextAlign.right), _cell('Total', baseSize, bold: true, align: pw.TextAlign.right)]),
-              ...items.asMap().entries.map((e) => pw.TableRow(children: [_cell('${e.key + 1}', baseSize, align: pw.TextAlign.center), _cell(e.value.productName, baseSize), _cell(fmtQty(e.value.qty), baseSize, align: pw.TextAlign.center), _cell(_num(e.value.unitPrice), baseSize, align: pw.TextAlign.right), _cell(_num(e.value.qty * e.value.unitPrice), baseSize, align: pw.TextAlign.right)])),
-            ],
-          ),
-          pw.SizedBox(height: 8),
-        ],
+        pw.Table(
+          border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey700),
+          columnWidths: const {0: pw.FlexColumnWidth(0.8), 1: pw.FlexColumnWidth(3.6), 2: pw.FlexColumnWidth(1.2), 3: pw.FlexColumnWidth(2.0), 4: pw.FlexColumnWidth(2.2)},
+          children: [
+            pw.TableRow(decoration: const pw.BoxDecoration(color: PdfColors.grey200), children: [_cell('S/N', baseSize - 0.5, bold: true, align: pw.TextAlign.center), _cell('Item', baseSize - 0.5, bold: true), _cell('Qty', baseSize - 0.5, bold: true, align: pw.TextAlign.center), _cell('Price', baseSize - 0.5, bold: true, align: pw.TextAlign.right), _cell('Total', baseSize - 0.5, bold: true, align: pw.TextAlign.right)]),
+            ...items.asMap().entries.map((e) => pw.TableRow(children: [_cell('${e.key + 1}', baseSize - 0.5, align: pw.TextAlign.center), _cell(e.value.productName, baseSize - 0.5), _cell(fmtQty(e.value.qty), baseSize - 0.5, align: pw.TextAlign.center), _cell(_num(e.value.unitPrice), baseSize - 0.5, align: pw.TextAlign.right), _cell(_num(e.value.qty * e.value.unitPrice), baseSize - 0.5, align: pw.TextAlign.right)])),
+          ],
+        ),
+        pw.SizedBox(height: 8),
         _row('Subtotal', _money(sale.subtotal), baseSize, false),
         if (sale.discount > 0) _row('Discount', '-${_money(sale.discount)}', baseSize, false),
         _row('TOTAL AMOUNT', _money(sale.total), baseSize + 1, true),
         _row('Paid Amount', _money(sale.amountPaid), baseSize, false),
-        _row('Remaining Balance', _money(sale.balanceAdded), baseSize, sale.balanceAdded > 0),
+        _row('Remaining Balance', _money(sale.balanceAdded), baseSize, sale.balanceAdded != 0),
         pw.SizedBox(height: 10),
         pw.Center(child: pw.Text('Mun gode da kasuwanci!', style: pw.TextStyle(fontSize: baseSize))),
       ]),
@@ -1252,82 +1346,58 @@ class ReceiptService {
     return doc.save();
   }
 
-  static Future<Uint8List> buildPurchasePdf({required ReceiptPaper paper, required Map<String, String> shop, required PurchaseOrderRecord po, required List<PurchaseOrderItemRecord> items}) async {
+  static Future<Uint8List> buildPurchasePdf({required ReceiptPaper paper, InvoiceStyle style = InvoiceStyle.classic, required Map<String, String> shop, required PurchaseOrderRecord po, required List<PurchaseOrderItemRecord> items}) async {
     final doc = pw.Document();
-    final format = switch (paper) { ReceiptPaper.thermal80 => PdfPageFormat.roll80, ReceiptPaper.thermal58 => PdfPageFormat.roll57, ReceiptPaper.a4 => PdfPageFormat.a4 };
-    final isThermal = paper != ReceiptPaper.a4;
-    final baseSize = paper == ReceiptPaper.thermal58 ? 8.0 : (isThermal ? 9.5 : 10.5);
-    final titleSize = paper == ReceiptPaper.thermal58 ? 11.0 : (isThermal ? 13.0 : 18.0);
-    final dateStr = po.createdAt.length >= 16 ? po.createdAt.substring(0, 16).replaceAll('T', ' ') : po.createdAt;
-    final balance = (po.totalAmount - po.amountPaid) > 0 ? (po.totalAmount - po.amountPaid) : 0.0;
+    final isThermal = paper == ReceiptPaper.thermal80 || paper == ReceiptPaper.thermal58;
+    final baseSize = paper == ReceiptPaper.thermal58 ? 7.5 : (isThermal ? 9.0 : 10.0);
+    final titleSize = paper == ReceiptPaper.thermal58 ? 10.5 : (isThermal ? 12.5 : 17.0);
+    final dateFmt = shop['date_format'] ?? 'dd/MM/yyyy HH:mm';
+    final dateStr = formatAppIso(po.createdAt, dateFmt);
+    final balance = po.totalAmount - po.amountPaid;
+    final logo = _decodeLogo(shop);
+
     doc.addPage(pw.Page(
-      pageFormat: format,
-      margin: isThermal ? const pw.EdgeInsets.all(8) : const pw.EdgeInsets.all(28),
+      pageFormat: _formatFor(paper),
+      margin: isThermal ? const pw.EdgeInsets.all(6) : const pw.EdgeInsets.all(24),
       build: (_) => pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: [
-        pw.Center(child: pw.Text(shop['shop_name'] ?? 'AMANA BUSINESS MANAGER', style: pw.TextStyle(fontSize: titleSize, fontWeight: pw.FontWeight.bold))),
-        pw.Center(child: pw.Text(shop['shop_address'] ?? '', style: pw.TextStyle(fontSize: baseSize - 1))),
+        _headerBlock(shop, 'PURCHASE INVOICE', style, baseSize, titleSize, logo),
         pw.SizedBox(height: 6),
-        pw.Divider(thickness: 0.8),
-        pw.Center(child: pw.Text('PURCHASE INVOICE', style: pw.TextStyle(fontSize: baseSize + 1, fontWeight: pw.FontWeight.bold))),
         pw.Text('Invoice: ${po.poNumber}', style: pw.TextStyle(fontSize: baseSize, fontWeight: pw.FontWeight.bold)),
         pw.Text('Date: $dateStr', style: pw.TextStyle(fontSize: baseSize)),
         pw.Text('Supplier: ${po.supplierName}', style: pw.TextStyle(fontSize: baseSize)),
         pw.SizedBox(height: 6),
-        if (isThermal) ...[
-          pw.Divider(thickness: 0.8),
-          ...items.asMap().entries.map((e) => pw.Padding(padding: const pw.EdgeInsets.symmetric(vertical: 2), child: pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
-            pw.Expanded(child: pw.Text('${e.key + 1}. ${e.value.productName}\n   ${fmtQty(e.value.qty)} x ${_num(e.value.unitCost)}', style: pw.TextStyle(fontSize: baseSize))),
-            pw.Text(_num(e.value.qty * e.value.unitCost), style: pw.TextStyle(fontSize: baseSize)),
-          ]))),
-          pw.Divider(thickness: 0.8),
-        ] else ...[
-          pw.Table(
-            border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey600),
-            columnWidths: const {0: pw.FlexColumnWidth(0.9), 1: pw.FlexColumnWidth(4.0), 2: pw.FlexColumnWidth(1.3), 3: pw.FlexColumnWidth(2.2), 4: pw.FlexColumnWidth(2.4)},
-            children: [
-              pw.TableRow(decoration: const pw.BoxDecoration(color: PdfColors.grey200), children: [_cell('S/N', baseSize, bold: true, align: pw.TextAlign.center), _cell('Item', baseSize, bold: true), _cell('Qty', baseSize, bold: true, align: pw.TextAlign.center), _cell('Cost', baseSize, bold: true, align: pw.TextAlign.right), _cell('Total', baseSize, bold: true, align: pw.TextAlign.right)]),
-              ...items.asMap().entries.map((e) => pw.TableRow(children: [_cell('${e.key + 1}', baseSize, align: pw.TextAlign.center), _cell(e.value.productName, baseSize), _cell(fmtQty(e.value.qty), baseSize, align: pw.TextAlign.center), _cell(_num(e.value.unitCost), baseSize, align: pw.TextAlign.right), _cell(_num(e.value.qty * e.value.unitCost), baseSize, align: pw.TextAlign.right)])),
-            ],
-          ),
-          pw.SizedBox(height: 8),
-        ],
+        pw.Table(
+          border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey700),
+          columnWidths: const {0: pw.FlexColumnWidth(0.8), 1: pw.FlexColumnWidth(3.6), 2: pw.FlexColumnWidth(1.2), 3: pw.FlexColumnWidth(2.0), 4: pw.FlexColumnWidth(2.2)},
+          children: [
+            pw.TableRow(decoration: const pw.BoxDecoration(color: PdfColors.grey200), children: [_cell('S/N', baseSize - 0.5, bold: true, align: pw.TextAlign.center), _cell('Item', baseSize - 0.5, bold: true), _cell('Qty', baseSize - 0.5, bold: true, align: pw.TextAlign.center), _cell('Cost', baseSize - 0.5, bold: true, align: pw.TextAlign.right), _cell('Total', baseSize - 0.5, bold: true, align: pw.TextAlign.right)]),
+            ...items.asMap().entries.map((e) => pw.TableRow(children: [_cell('${e.key + 1}', baseSize - 0.5, align: pw.TextAlign.center), _cell(e.value.productName, baseSize - 0.5), _cell(fmtQty(e.value.qty), baseSize - 0.5, align: pw.TextAlign.center), _cell(_num(e.value.unitCost), baseSize - 0.5, align: pw.TextAlign.right), _cell(_num(e.value.qty * e.value.unitCost), baseSize - 0.5, align: pw.TextAlign.right)])),
+          ],
+        ),
+        pw.SizedBox(height: 8),
         _row('TOTAL AMOUNT', _money(po.totalAmount), baseSize + 1, true),
         _row('Paid Amount', _money(po.amountPaid), baseSize, false),
-        _row('Remaining Balance', _money(balance), baseSize, balance > 0),
+        _row('Remaining Balance', _money(balance), baseSize, balance != 0),
       ]),
     ));
     return doc.save();
   }
 
-  static Future<Uint8List> buildTableReportPdf({
-    required ReceiptPaper paper,
-    required Map<String, String> shop,
-    required String title,
-    required String subtitle,
-    required List<String> headers,
-    required List<List<String>> rows,
-    required List<({String label, String value, bool bold})> summaryLines,
-  }) async {
+  static Future<Uint8List> buildTableReportPdf({required ReceiptPaper paper, required Map<String, String> shop, required String title, required String subtitle, required List<String> headers, required List<List<String>> rows, required List<({String label, String value, bool bold})> summaryLines}) async {
     final doc = pw.Document();
-    final isThermal = paper == ReceiptPaper.thermal80;
-    final baseSize = isThermal ? 8.5 : 10.0;
-    final titleSize = isThermal ? 12.0 : 17.0;
+    final isThermal = paper == ReceiptPaper.thermal80 || paper == ReceiptPaper.thermal58;
+    final baseSize = isThermal ? 8.0 : 9.5;
+    final titleSize = isThermal ? 11.5 : 16.0;
+    final logo = _decodeLogo(shop);
 
     final content = <pw.Widget>[
-      pw.Center(child: pw.Text(shop['shop_name'] ?? 'AMANA BUSINESS MANAGER', style: pw.TextStyle(fontSize: titleSize, fontWeight: pw.FontWeight.bold))),
-      if ((shop['shop_phone'] ?? '').isNotEmpty) pw.Center(child: pw.Text('Tel: ${shop['shop_phone']}', style: pw.TextStyle(fontSize: baseSize - 1))),
-      pw.SizedBox(height: 6),
-      pw.Divider(thickness: 0.8),
-      pw.Center(child: pw.Text(title, style: pw.TextStyle(fontSize: baseSize + 2, fontWeight: pw.FontWeight.bold))),
+      _headerBlock(shop, title, InvoiceStyle.classic, baseSize, titleSize, logo),
       if (subtitle.isNotEmpty) pw.Center(child: pw.Text(subtitle, style: pw.TextStyle(fontSize: baseSize - 1))),
       pw.SizedBox(height: 8),
       pw.Table(
-        border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey600),
+        border: pw.TableBorder.all(width: 0.5, color: PdfColors.grey700),
         children: [
-          pw.TableRow(
-            decoration: const pw.BoxDecoration(color: PdfColors.grey200),
-            children: headers.map((h) => _cell(h, baseSize - 0.5, bold: true)).toList(),
-          ),
+          pw.TableRow(decoration: const pw.BoxDecoration(color: PdfColors.grey200), children: headers.map((h) => _cell(h, baseSize - 0.5, bold: true)).toList()),
           ...rows.map((r) => pw.TableRow(children: r.map((c) => _cell(c, baseSize - 0.5)).toList())),
         ],
       ),
@@ -1336,17 +1406,9 @@ class ReceiptService {
     ];
 
     if (isThermal) {
-      doc.addPage(pw.Page(
-        pageFormat: PdfPageFormat.roll80,
-        margin: const pw.EdgeInsets.all(8),
-        build: (_) => pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: content),
-      ));
+      doc.addPage(pw.Page(pageFormat: _formatFor(paper), margin: const pw.EdgeInsets.all(6), build: (_) => pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: content)));
     } else {
-      doc.addPage(pw.MultiPage(
-        pageFormat: PdfPageFormat.a4,
-        margin: const pw.EdgeInsets.all(24),
-        build: (_) => content,
-      ));
+      doc.addPage(pw.MultiPage(pageFormat: _formatFor(paper), margin: const pw.EdgeInsets.all(22), build: (_) => content));
     }
     return doc.save();
   }
@@ -1356,20 +1418,20 @@ class ReceiptService {
     return pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [pw.Text(l, style: s), pw.Text(v, style: s)]);
   }
 
-  static Future<void> printReceipt({required ReceiptPaper paper, required Map<String, String> shop, required SaleRecord sale, required List<SaleItemRecord> items}) async {
-    await Printing.layoutPdf(name: '${sale.receiptNo}.pdf', onLayout: (_) => buildReceiptPdf(paper: paper, shop: shop, sale: sale, items: items));
+  static Future<void> printReceipt({required ReceiptPaper paper, InvoiceStyle style = InvoiceStyle.classic, required Map<String, String> shop, required SaleRecord sale, required List<SaleItemRecord> items}) async {
+    await Printing.layoutPdf(name: '${sale.receiptNo}.pdf', onLayout: (_) => buildReceiptPdf(paper: paper, style: style, shop: shop, sale: sale, items: items));
   }
 
-  static Future<void> shareReceipt({required ReceiptPaper paper, required Map<String, String> shop, required SaleRecord sale, required List<SaleItemRecord> items}) async {
-    await Printing.sharePdf(bytes: await buildReceiptPdf(paper: paper, shop: shop, sale: sale, items: items), filename: '${sale.receiptNo}.pdf');
+  static Future<void> shareReceipt({required ReceiptPaper paper, InvoiceStyle style = InvoiceStyle.classic, required Map<String, String> shop, required SaleRecord sale, required List<SaleItemRecord> items}) async {
+    await Printing.sharePdf(bytes: await buildReceiptPdf(paper: paper, style: style, shop: shop, sale: sale, items: items), filename: '${sale.receiptNo}.pdf');
   }
 
-  static Future<void> printPurchaseInvoice({required ReceiptPaper paper, required Map<String, String> shop, required PurchaseOrderRecord po, required List<PurchaseOrderItemRecord> items}) async {
-    await Printing.layoutPdf(name: '${po.poNumber}.pdf', onLayout: (_) => buildPurchasePdf(paper: paper, shop: shop, po: po, items: items));
+  static Future<void> printPurchaseInvoice({required ReceiptPaper paper, InvoiceStyle style = InvoiceStyle.classic, required Map<String, String> shop, required PurchaseOrderRecord po, required List<PurchaseOrderItemRecord> items}) async {
+    await Printing.layoutPdf(name: '${po.poNumber}.pdf', onLayout: (_) => buildPurchasePdf(paper: paper, style: style, shop: shop, po: po, items: items));
   }
 
-  static Future<void> sharePurchaseInvoice({required ReceiptPaper paper, required Map<String, String> shop, required PurchaseOrderRecord po, required List<PurchaseOrderItemRecord> items}) async {
-    await Printing.sharePdf(bytes: await buildPurchasePdf(paper: paper, shop: shop, po: po, items: items), filename: '${po.poNumber}.pdf');
+  static Future<void> sharePurchaseInvoice({required ReceiptPaper paper, InvoiceStyle style = InvoiceStyle.classic, required Map<String, String> shop, required PurchaseOrderRecord po, required List<PurchaseOrderItemRecord> items}) async {
+    await Printing.sharePdf(bytes: await buildPurchasePdf(paper: paper, style: style, shop: shop, po: po, items: items), filename: '${po.poNumber}.pdf');
   }
 
   static Future<void> printTableReport({required ReceiptPaper paper, required Map<String, String> shop, required String title, required String subtitle, required List<String> headers, required List<List<String>> rows, required List<({String label, String value, bool bold})> summaryLines}) async {
