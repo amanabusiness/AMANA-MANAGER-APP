@@ -21,6 +21,10 @@ jobs:
           if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
             sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' "$MANIFEST"
           fi
+          if ! grep -q "android.permission.USE_BIOMETRIC" "$MANIFEST"; then
+            sed -i 's/<application/<uses-permission android:name="android.permission.USE_BIOMETRIC"\/>\n    <application/' "$MANIFEST"
+          fi
+          find android/app/src -name "MainActivity.kt" -exec sed -i 's/FlutterActivity/FlutterFragmentActivity/g' {} +
       - run: flutter pub get
       - run: flutter analyze --no-fatal-infos lib
       - run: flutter build apk --release
