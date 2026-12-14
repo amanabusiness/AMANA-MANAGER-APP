@@ -171,7 +171,8 @@ class CartLine {
   double qty;
   double unitPrice;
   double unitCost;
-  CartLine({required this.product, required this.qty, required this.unitPrice, required this.unitCost});
+  bool preSale;
+  CartLine({required this.product, required this.qty, required this.unitPrice, required this.unitCost, this.preSale = false});
   double get lineTotal => qty * unitPrice;
   double get lineCostTotal => qty * unitCost;
 }
@@ -422,6 +423,10 @@ class OpenCloseReport {
   final double debtIn;
   final double purchaseOut;
   final double expenseOut;
+  double get totalOpenQty => items.fold(0, (s, i) => s + i.openQty);
+  double get totalInQty => items.fold(0, (s, i) => s + i.inQty);
+  double get totalOutQty => items.fold(0, (s, i) => s + i.outQty);
+  double get totalCloseQty => items.fold(0, (s, i) => s + i.closeQty);
   double get amountIn => salesIn + debtIn;
   double get amountOut => purchaseOut + expenseOut;
   double get netCash => amountIn - amountOut;
@@ -491,6 +496,8 @@ class AmanaDb {
     await db.insert('app_settings', {'key': 'sync_url', 'value': ''});
     await db.insert('app_settings', {'key': 'date_format', 'value': 'dd/MM/yyyy HH:mm'});
     await db.insert('app_settings', {'key': 'date_mode', 'value': 'auto'});
+    await db.insert('app_settings', {'key': 'fingerprint_enabled', 'value': '0'});
+    await db.insert('app_settings', {'key': 'fingerprint_staff_id', 'value': '1'});
     await db.insert('app_settings', {'key': 'next_sale_inv', 'value': '1'});
     await db.insert('app_settings', {'key': 'next_purchase_inv', 'value': '1'});
   }
@@ -563,6 +570,17 @@ class AmanaDb {
     return rows.isEmpty ? null : StaffUser.fromMap(rows.first);
   }
 
+  Future<StaffUser?> getFingerprintUser() async {
+    final db = await database;
+    final s = await getShopSettings();
+    final id = int.tryParse(s['fingerprint_staff_id'] ?? '1') ?? 1;
+    var rows = await db.query('staff_users', where: 'id = ? AND active = 1', whereArgs: [id], limit: 1);
+    if (rows.isEmpty) {
+      rows = await db.query('staff_users', where: 'role = ? AND active = 1', whereArgs: ['admin'], limit: 1);
+    }
+    return rows.isEmpty ? null : StaffUser.fromMap(rows.first);
+  }
+
   Future<StaffUser?> verifyAdminPin(String pin) async {
     final db = await database;
     final rows = await db.query('staff_users', where: 'pin_hash = ? AND role = ? AND active = 1', whereArgs: [AmanaMath.hashPin(pin), 'admin'], limit: 1);
@@ -614,6 +632,12 @@ class AmanaDb {
     final db = await database;
     final q = query.trim();
     final rows = q.isEmpty ? await db.query('products', orderBy: 'name ASC') : await db.query('products', where: 'name LIKE ? OR sku LIKE ?', whereArgs: ['%$q%', '%$q%'], orderBy: 'name ASC');
+    return rows.map(Product.fromMap).toList();
+  }
+
+  Future<List<Product>> getLowStockProducts() async {
+    final db = await database;
+    final rows = await db.rawQuery('SELECT * FROM products WHERE stock_qty <= reorder_level ORDER BY stock_qty ASC');
     return rows.map(Product.fromMap).toList();
   }
 
@@ -741,14 +765,8 @@ class AmanaDb {
       where.add('(po_number LIKE ? OR supplier_name LIKE ? OR created_at LIKE ? OR id IN (SELECT po_id FROM purchase_order_items WHERE product_name LIKE ?))');
       args.addAll([like, like, like, like]);
     }
-    if (from != null) {
-      where.add('created_at >= ?');
-      args.add(from.toIso8601String());
-    }
-    if (to != null) {
-      where.add('created_at <= ?');
-      args.add(to.toIso8601String());
-    }
+    if (from != null) { where.add('created_at >= ?'); args.add(from.toIso8601String()); }
+    if (to != null) { where.add('created_at <= ?'); args.add(to.toIso8601String()); }
     final sql = 'SELECT * FROM purchase_orders${where.isEmpty ? "" : " WHERE ${where.join(" AND ")}"} ORDER BY id DESC LIMIT 300';
     return (await db.rawQuery(sql, args)).map(PurchaseOrderRecord.fromMap).toList();
   }
@@ -863,7 +881,7 @@ class AmanaDb {
       for (final row in await txn.query('purchase_order_items', where: 'po_id = ?', whereArgs: [poId])) {
         final pid = row['product_id'] as int;
         final qty = (row['qty'] as num).toDouble();
-        if (pid > 0) await txn.rawUpdate('UPDATE products SET stock_qty = MAX(0, stock_qty - ?), updated_at = ? WHERE id = ?', [qty, _now(), pid]);
+        if (pid > 0) await txn.rawUpdate('UPDATE products SET stock_qty = stock_qty - ?, updated_at = ? WHERE id = ?', [qty, _now(), pid]);
       }
       if (po.supplierId > 0) {
         final rem = po.totalAmount + po.oldBalance - po.amountPaid;
@@ -949,6 +967,7 @@ class AmanaDb {
     String? clientName,
     DateTime? saleDate,
     String? invoiceNo,
+    bool allowOversell = false,
     required StaffUser actor,
   }) async {
     if (cart.isEmpty) throw Exception('Kwandon sayarwa babu komai');
@@ -965,7 +984,9 @@ class AmanaDb {
           final pRows = await txn.query('products', where: 'id = ?', whereArgs: [prodId]);
           if (pRows.isEmpty) throw Exception('Ba a sami ${line.product.name} ba');
           final latest = Product.fromMap(pRows.first);
-          if (latest.stockQty < line.qty) throw Exception('Kayan "${latest.name}" sun gaza! Akwai ${latest.stockQty} kawai.');
+          if (!allowOversell && latest.stockQty < line.qty) {
+            throw Exception('Kayan "${latest.name}" sun gaza! Akwai ${latest.stockQty} kawai.');
+          }
           totalCost += line.qty * latest.wacCost;
         }
         subtotal += line.qty * line.unitPrice;
@@ -990,7 +1011,7 @@ class AmanaDb {
         if (cRows.isNotEmpty) oldBal = (cRows.first['balance_due'] as num?)?.toDouble() ?? 0.0;
       }
 
-      final remBalance = (total + oldBal) - paid; // Negative (-) if paid > total + oldBal
+      final remBalance = (total + oldBal) - paid;
       if (custId == null && remBalance > 0.001) {
         custId = await txn.insert('customers', {'name': custName, 'phone': '', 'address': '', 'balance_due': 0.0, 'created_at': when});
       }
@@ -1004,11 +1025,15 @@ class AmanaDb {
         final prodId = line.product.id ?? 0;
         double unitCost = 0;
         String prodName = line.product.name.trim();
+        bool isNoStock = line.preSale;
         if (prodId > 0) {
           final latest = Product.fromMap((await txn.query('products', where: 'id = ?', whereArgs: [prodId])).first);
+          if (latest.stockQty < line.qty) isNoStock = true;
           await txn.update('products', {'stock_qty': latest.stockQty - line.qty, 'updated_at': when}, where: 'id = ?', whereArgs: [latest.id]);
           unitCost = latest.wacCost;
-          prodName = latest.name;
+          prodName = isNoStock ? '${latest.name} [NO STOCK]' : latest.name;
+        } else if (isNoStock) {
+          prodName = '$prodName [NO STOCK]';
         }
         final m = {'sale_id': saleId, 'product_id': prodId, 'product_name': prodName, 'qty': line.qty, 'unit_price': line.unitPrice, 'unit_cost': unitCost};
         final itemId = await txn.insert('sale_items', m);
@@ -1020,7 +1045,7 @@ class AmanaDb {
       }
 
       createdSale = SaleRecord(id: saleId, receiptNo: receiptNo, customerId: custId, customerName: custName, staffId: actor.id, staffName: actor.name, paymentMethod: paymentMethod, subtotal: subtotal, discount: discount, total: total, oldBalance: oldBal, amountPaid: paid, balanceAdded: remBalance, totalCost: totalCost, status: 'completed', createdAt: when);
-      await _logAndQueue(txn, actorName: actor.name, actorRole: actor.role.label, action: 'SALE', details: 'Ciniki $receiptNo ($custName): $total', entityType: 'sale', entityId: '$saleId', operation: 'INSERT', payload: {'receipt_no': receiptNo, 'total': total});
+      await _logAndQueue(txn, actorName: actor.name, actorRole: actor.role.label, action: allowOversell ? 'PRE_SALE' : 'SALE', details: 'Ciniki $receiptNo ($custName): $total', entityType: 'sale', entityId: '$saleId', operation: 'INSERT', payload: {'receipt_no': receiptNo, 'total': total});
     });
     return (sale: createdSale, items: createdItems);
   }
@@ -1064,6 +1089,7 @@ class AmanaDb {
     required String paymentMethod,
     required DateTime saleDate,
     required String invoiceNo,
+    bool allowOversell = true,
     required StaffUser actor,
   }) async {
     if (cart.isEmpty) throw Exception('Saka aƙalla kaya guda ɗaya');
@@ -1082,7 +1108,7 @@ class AmanaDb {
           final pRows = await txn.query('products', where: 'id = ?', whereArgs: [pid]);
           if (pRows.isNotEmpty) {
             final latest = Product.fromMap(pRows.first);
-            if (latest.stockQty < line.qty) throw Exception('Kayan "${latest.name}" sun gaza!');
+            if (!allowOversell && latest.stockQty < line.qty) throw Exception('Kayan "${latest.name}" sun gaza!');
             totalCost += line.qty * latest.wacCost;
           }
         }
@@ -1139,14 +1165,8 @@ class AmanaDb {
       where.add('(receipt_no LIKE ? OR customer_name LIKE ? OR created_at LIKE ? OR id IN (SELECT sale_id FROM sale_items WHERE product_name LIKE ?))');
       args.addAll([like, like, like, like]);
     }
-    if (from != null) {
-      where.add('created_at >= ?');
-      args.add(from.toIso8601String());
-    }
-    if (to != null) {
-      where.add('created_at <= ?');
-      args.add(to.toIso8601String());
-    }
+    if (from != null) { where.add('created_at >= ?'); args.add(from.toIso8601String()); }
+    if (to != null) { where.add('created_at <= ?'); args.add(to.toIso8601String()); }
     final sql = 'SELECT * FROM sales${where.isEmpty ? "" : " WHERE ${where.join(" AND ")}"} ORDER BY id DESC LIMIT 300';
     return (await db.rawQuery(sql, args)).map(SaleRecord.fromMap).toList();
   }
@@ -1218,10 +1238,8 @@ class AmanaDb {
       final inAfter = (rInAfter.first['q'] as num).toDouble();
       final outAfter = (rOutAfter.first['q'] as num).toDouble();
 
-      final rawClose = prod.stockQty - inAfter + outAfter;
-      final closeQty = rawClose < 0 ? 0.0 : rawClose;
-      final rawOpen = closeQty - inDur + outDur;
-      final openQty = rawOpen < 0 ? 0.0 : rawOpen;
+      final closeQty = prod.stockQty - inAfter + outAfter;
+      final openQty = closeQty - inDur + outDur;
       final row = OpenCloseItemRow(name: prod.name, unit: prod.unit, openQty: openQty, inQty: inDur, outQty: outDur, closeQty: closeQty, price: prod.sellPrice);
       totOpen += row.openAmount;
       totClose += row.closeAmount;
@@ -1396,6 +1414,7 @@ class ReceiptService {
     final dateFmt = shop['date_format'] ?? 'dd/MM/yyyy HH:mm';
     final dateStr = formatAppIso(sale.createdAt, dateFmt);
     final logo = _decodeLogo(shop);
+    final totQty = items.fold<double>(0, (s, i) => s + i.qty);
 
     doc.addPage(pw.Page(
       pageFormat: _formatFor(paper, landscape: landscape),
@@ -1415,6 +1434,7 @@ class ReceiptService {
           ],
         ),
         pw.SizedBox(height: 8),
+        _row('Total Quantity', fmtQty(totQty), baseSize, false),
         if (sale.discount > 0) _row('Discount', '-${_money(sale.discount)}', baseSize, false),
         _row('Current Invoice Total', _money(sale.total), baseSize, false),
         if (sale.oldBalance > 0) _row('Old Balance', _money(sale.oldBalance), baseSize, false),
@@ -1437,6 +1457,7 @@ class ReceiptService {
     final dateStr = formatAppIso(po.createdAt, dateFmt);
     final balance = po.grandPayable - po.amountPaid;
     final logo = _decodeLogo(shop);
+    final totQty = items.fold<double>(0, (s, i) => s + i.qty);
 
     doc.addPage(pw.Page(
       pageFormat: _formatFor(paper, landscape: landscape),
@@ -1456,6 +1477,7 @@ class ReceiptService {
           ],
         ),
         pw.SizedBox(height: 8),
+        _row('Total Quantity', fmtQty(totQty), baseSize, false),
         _row('Current Invoice Total', _money(po.totalAmount), baseSize, false),
         if (po.oldBalance > 0) _row('Old Balance', _money(po.oldBalance), baseSize, false),
         _row('TOTAL PAYABLE', _money(po.grandPayable), baseSize + 1, true),
